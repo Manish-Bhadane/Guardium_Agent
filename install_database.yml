@@ -1,0 +1,2561 @@
+---
+- name: Setup Dynamic Target Host
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_platform: "{{ platform | lower }}"
+    target_server_ip: "{{ server_ip }}"
+    target_server_user: "{{ server_user }}"
+    target_server_password: "{{ server_password }}"
+  tasks:
+    - name: Validate required connection inputs
+      assert:
+        that:
+          - target_platform is defined
+          - target_platform in ['linux', 'windows']
+          - target_server_ip is defined
+          - target_server_ip | length > 0
+          - target_server_user is defined
+          - target_server_user | length > 0
+          - target_server_password is defined
+          - target_server_password | length > 0
+        fail_msg: "Required survey fields missing: platform, server_ip, server_user, server_password"
+
+    - name: Add Linux target dynamically
+      add_host:
+        name: dynamic_db_target
+        groups: dynamic_targets
+        ansible_host: "{{ target_server_ip }}"
+        ansible_user: "{{ target_server_user }}"
+        ansible_password: "{{ target_server_password }}"
+        ansible_connection: ssh
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
+        ansible_python_interpreter: /usr/bin/python3
+      when: target_platform == 'linux'
+      changed_when: false
+
+    - name: Add Windows target dynamically
+      add_host:
+        name: dynamic_db_target
+        groups: dynamic_targets
+        ansible_host: "{{ target_server_ip }}"
+        ansible_user: "{{ target_server_user }}"
+        ansible_password: "{{ target_server_password }}"
+        ansible_connection: winrm
+        ansible_port: 5986
+        ansible_winrm_transport: ntlm
+        ansible_winrm_server_cert_validation: ignore
+        ansible_shell_type: powershell
+      when: target_platform == 'windows'
+      changed_when: false
+
+- name: Install Database on Target Server
+  hosts: dynamic_targets
+  gather_facts: true
+  become: "{{ platform | lower == 'linux' }}"
+  vars:
+    platform: "{{ platform | lower }}"
+    db_type: "{{ db_type | lower }}"
+    db_name: "{{ db_name }}"
+    db_admin_user: "{{ db_admin_user }}"
+    db_admin_password: "{{ db_admin_password }}"
+
+    supported_db_types:
+      - postgresql
+      - mysql
+      - mariadb
+      - mongodb
+      - cassandra
+      - oracle
+      - db2
+      - informix
+
+    db_port_map:
+      postgresql: 5432
+      mysql: 3306
+      mariadb: 3306
+      mongodb: 27017
+      cassandra: 9042
+      oracle: 1521
+      db2: 50000
+      informix: 9088
+
+    db_port: "{{ db_port_map[db_type] }}"
+
+    linux_data_dir_map:
+      postgresql: "/var/lib/pgsql/data"
+      mysql: "/var/lib/mysql"
+      mariadb: "/var/lib/mysql"
+      mongodb: "/var/lib/mongo"
+      cassandra: "/var/lib/cassandra/data"
+      oracle: "/opt/oracle/oradata"
+      db2: "/home/db2inst1/db2inst1"
+      informix: "/opt/ibm/informix/data"
+
+    windows_data_dir_map:
+      postgresql: "C:\\Program Files\\PostgreSQL\\data"
+      mysql: "C:\\ProgramData\\MySQL\\MySQL Server\\Data"
+      mariadb: "C:\\Program Files\\MariaDB\\data"
+      mongodb: "C:\\data\\db"
+      cassandra: "C:\\ProgramData\\Cassandra\\data"
+      oracle: "C:\\app\\oracle\\oradata"
+      db2: "C:\\DB2\\data"
+      informix: "C:\\informix\\data"
+
+    # Optional custom package URLs (can be overridden via AWX survey or CLI vars)
+    oracle_installer_url: "{{ oracle_package_url | default('https://download.oracle.com/otn-pub/otn_software/db-free/oracle-database-free-23ai-1.0-1.el8.x86_64.rpm') }}"
+    oracle_preinstall_url: "{{ oracle_preinstall_package_url | default('https://yum.oracle.com/repo/OracleLinux/OL8/appstream/x86_64/getPackage/oracle-database-preinstall-23ai-1.0-2.el8.x86_64.rpm') }}"
+    # Oracle release selector: "free" (default, Oracle Database Free 23ai RPM), "19c" (Enterprise 19.3 from ZIP)
+    # or "21c" (Enterprise 21.3 from ZIP)
+    oracle_release: "{{ oracle_db_version | default('free') | lower }}"
+
+    # Per-release ZIP settings (used only when oracle_release is 19c or 21c).
+    # The 21c sha256 is empty on purpose: the checksum is skipped (and printed) until you set oracle_zip_sha256.
+    oracle_release_map:
+      '19c':
+        version: '19.0.0'
+        zip: /opt/LINUX.X64_193000_db_home.zip
+        sha256: ba8329c757133da313ed3b6d7f86c5ac42cd9970a28bf2e6233f3235233aa8d8
+      '21c':
+        version: '21.0.0'
+        zip: /opt/LINUX.X64_213000_db_home.zip
+        sha256: ''
+    oracle_rel: "{{ oracle_release_map[oracle_release] if oracle_release in oracle_release_map else oracle_release_map['19c'] }}"
+
+    # Oracle ZIP-based settings (19c and 21c). Overrides: oracle_zip_file, oracle_zip_sha256_value,
+    # oracle_pdb, oracle_edition_name (the old oracle_19c_* names still work).
+    oracle_sid: "{{ db_name | upper }}"
+    oracle_pdb_name: "{{ (oracle_pdb | default(oracle_19c_pdb_name | default('ORCLPDB1'))) | upper }}"
+    oracle_edition: "{{ oracle_edition_name | default(oracle_19c_edition | default('EE')) }}"
+    oracle_base: /u01/app/oracle
+    oracle_home: "/u01/app/oracle/product/{{ oracle_rel.version }}/dbhome_1"
+    oracle_inventory: /u01/app/oraInventory
+    oracle_data_dir: /u01/oradata
+    oracle_zip_path: "{{ oracle_zip_file | default(oracle_19c_zip_path | default(oracle_rel.zip)) }}"
+    file_server_host: "{{ source_host | default('file-server.example.com') }}"
+    file_server_user: "{{ source_user | default('root') }}"
+    file_server_path: "{{ source_installer_path | default(oracle_rel.zip) }}"
+    oracle_zip_sha256: "{{ oracle_zip_sha256_value | default(oracle_19c_zip_sha256 | default(oracle_rel.sha256)) }}"
+    db2_installer_url: "{{ db2_package_url | default('') }}"
+
+    # Db2 release selector (survey variable db2_db_version): "11.5" (default) or "12.1". The media are the universal
+    # fix pack images on the file server (they contain db2_install and db2setup). Overrides: db2_tar_file, db2_tar_sha256.
+    db2_release: "{{ db2_db_version | default('11.5') | string }}"
+    db2_release_map:
+      '11.5':
+        full: '11.5.9'
+        tar: /opt/db2/11.5/v11.5.9_linuxx64_universal_fixpack.tar.gz
+        sha256: fbf2db621b3ba6721efa0ea0343a7fcb06e57ad903dca134d6735f15117b2e8b
+        dir: /opt/ibm/db2/V11.5
+        icrt_opts: ''
+      '12.1':
+        full: '12.1.6'
+        tar: /opt/db2/12.1/v12.1.6_linuxx64_universal_fixpack.tar.gz
+        sha256: 926f7fa549fd32e4cbb4b2003375648dfb0b9ac214c20b12f95249c3f37c01b5
+        dir: /opt/ibm/db2/V12.1
+        icrt_opts: '-nosharedgroup'
+    db2_rel: "{{ db2_release_map[db2_release] if db2_release in db2_release_map else db2_release_map['11.5'] }}"
+    informix_installer_url: "{{ informix_package_url | default('') }}"
+
+    data_dir: >-
+      {{
+        linux_data_dir_map[db_type]
+        if platform == 'linux'
+        else windows_data_dir_map[db_type]
+      }}
+
+  pre_tasks:
+    - name: Validate required database inputs
+      assert:
+        that:
+          - platform in ['linux', 'windows']
+          - db_type in supported_db_types
+          - db_name is defined
+          - db_name | length > 0
+          - db_admin_user is defined
+          - db_admin_user | length > 0
+          - db_admin_password is defined
+          - db_admin_password | length > 0
+        fail_msg: "Required survey fields missing or invalid. Required: platform, db_type, db_name, db_admin_user, db_admin_password"
+
+    - name: Validate the Oracle release selector
+      assert:
+        that:
+          - oracle_release == 'free' or oracle_release in oracle_release_map
+        fail_msg: "oracle_db_version '{{ oracle_release }}' is not supported. Use free, 19c or 21c."
+      when: db_type == 'oracle'
+
+    - name: Display installation parameters
+      debug:
+        msg: |
+          Database Installation Parameters
+          =================================
+          Target Server: {{ ansible_host }}
+          Platform: {{ platform }}
+          OS Family: {{ ansible_os_family | default('windows') }}
+          Database Type: {{ db_type }}
+          Database Name: {{ db_name }}
+          Admin User: {{ db_admin_user }}
+          Database Port: {{ db_port }}
+          Data Directory: {{ data_dir }}
+
+  tasks:
+    - name: Linux | Detect deb822 Ubuntu source file
+      shell: "ls /etc/apt/sources.list.d/*.sources 2>/dev/null | head -1"
+      register: debian_sources_file
+      changed_when: false
+      failed_when: false
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+
+    - name: Linux | Switch Ubuntu apt sources from HTTP to HTTPS
+      replace:
+        path: "{{ debian_sources_file.stdout }}"
+        regexp: 'http://(archive|security)\\.ubuntu\\.com/ubuntu/'
+        replace: 'https://\\1.ubuntu.com/ubuntu/'
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+        - ansible_distribution == 'Ubuntu'
+        - debian_sources_file.stdout | length > 0
+
+    - name: Linux | Ensure Ubuntu universe component is enabled
+      replace:
+        path: "{{ debian_sources_file.stdout }}"
+        regexp: '^Components:\s+main$'
+        replace: 'Components: main universe'
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+        - ansible_distribution == 'Ubuntu'
+        - debian_sources_file.stdout | length > 0
+
+    - name: Linux | Update apt cache after Ubuntu repository normalization
+      apt:
+        update_cache: true
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+        - ansible_distribution == 'Ubuntu'
+
+    - name: Linux | Verify Ubuntu main repository is reachable over HTTPS
+      uri:
+        url: "https://archive.ubuntu.com/ubuntu/dists/{{ ansible_distribution_release }}/InRelease"
+        method: HEAD
+        timeout: 15
+        status_code: 200
+      register: ubuntu_main_repo_check
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+        - ansible_distribution == 'Ubuntu'
+
+    - name: Linux | Verify Ubuntu security repository is reachable over HTTPS
+      uri:
+        url: "https://security.ubuntu.com/ubuntu/dists/{{ ansible_distribution_release }}-security/InRelease"
+        method: HEAD
+        timeout: 15
+        status_code: 200
+      register: ubuntu_security_repo_check
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+        - ansible_distribution == 'Ubuntu'
+
+    - name: Linux | Fail fast when Ubuntu package repositories are unreachable
+      fail:
+        msg: >-
+          Ubuntu package repositories are not reachable from this target.
+          Automated installation requires outbound HTTPS access to archive.ubuntu.com
+          and security.ubuntu.com, or equivalent internal mirror configuration.
+      when:
+        - platform == 'linux'
+        - ansible_os_family == 'Debian'
+        - ansible_distribution == 'Ubuntu'
+        - ubuntu_main_repo_check is failed or ubuntu_security_repo_check is failed
+
+    - name: Linux | PostgreSQL on RedHat family
+      block:
+        - name: Install PostgreSQL packages on RedHat
+          dnf:
+            name:
+              - postgresql-server
+              - postgresql
+            state: present
+
+        - name: Initialize PostgreSQL database on RedHat
+          command: postgresql-setup --initdb
+          args:
+            creates: /var/lib/pgsql/data/PG_VERSION
+
+        - name: Configure PostgreSQL listen_addresses
+          lineinfile:
+            path: /var/lib/pgsql/data/postgresql.conf
+            regexp: "^#?listen_addresses\\s*="
+            line: "listen_addresses = '*'"
+
+        - name: Configure PostgreSQL client authentication
+          lineinfile:
+            path: /var/lib/pgsql/data/pg_hba.conf
+            line: "host    all             all             0.0.0.0/0               md5"
+
+        - name: Start and enable PostgreSQL on RedHat
+          systemd:
+            name: postgresql
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'postgresql'
+        - ansible_os_family == 'RedHat'
+
+    - name: Linux | PostgreSQL on Debian family
+      block:
+        - name: Install PostgreSQL packages on Debian
+          apt:
+            name:
+              - postgresql
+            state: present
+            update_cache: true
+
+        - name: Start and enable PostgreSQL on Debian
+          service:
+            name: postgresql
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'postgresql'
+        - ansible_os_family == 'Debian'
+
+    - name: Linux | PostgreSQL on SUSE family
+      block:
+        - name: Refresh zypper cache on SUSE
+          command: timeout 300 zypper --non-interactive --gpg-auto-import-keys refresh
+          changed_when: false
+
+        - name: Install PostgreSQL packages on SUSE
+          command: zypper --non-interactive install -y postgresql-server postgresql
+          args:
+            creates: /usr/bin/psql
+
+        - name: Ensure PostgreSQL data parent directory exists on SUSE
+          file:
+            path: /var/lib/pgsql
+            state: directory
+            owner: postgres
+            group: postgres
+            mode: "0755"
+
+        - name: Ensure PostgreSQL data directory exists on SUSE
+          file:
+            path: /var/lib/pgsql/data
+            state: directory
+            owner: postgres
+            group: postgres
+            mode: "0700"
+
+        - name: Initialize PostgreSQL database on SUSE
+          command: /usr/lib/postgresql17/bin/initdb -D /var/lib/pgsql/data
+          become_user: postgres
+          args:
+            creates: /var/lib/pgsql/data/PG_VERSION
+
+        - name: Configure PostgreSQL listen_addresses on SUSE
+          lineinfile:
+            path: /var/lib/pgsql/data/postgresql.conf
+            regexp: '^#?listen_addresses\s*='
+            line: "listen_addresses = '*'"
+
+        - name: Configure PostgreSQL client authentication on SUSE
+          lineinfile:
+            path: /var/lib/pgsql/data/pg_hba.conf
+            line: "host    all             all             0.0.0.0/0               md5"
+
+        - name: Start and enable PostgreSQL on SUSE
+          systemd:
+            name: postgresql
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'postgresql'
+        - ansible_os_family == 'Suse'
+
+    - name: Linux | MySQL on RedHat family
+      block:
+        - name: Install MySQL community repo package for EL8
+          dnf:
+            name: https://repo.mysql.com/mysql80-community-release-el8-1.noarch.rpm
+            state: present
+            disable_gpg_check: true
+          when: ansible_distribution_major_version | int == 8
+
+        - name: Install MySQL community repo package for EL9
+          dnf:
+            name: https://repo.mysql.com/mysql80-community-release-el9-1.noarch.rpm
+            state: present
+            disable_gpg_check: true
+          when: ansible_distribution_major_version | int == 9
+
+        - name: Disable default MySQL module if present
+          command: dnf -qy module disable mysql
+          changed_when: false
+          failed_when: false
+
+        - name: Install MySQL Community Server on RedHat
+          dnf:
+            name: mysql-community-server
+            state: present
+            disable_gpg_check: true
+
+        - name: Clean my.cnf from unsupported static validate_password parameters
+          lineinfile:
+            path: /etc/my.cnf
+            regexp: '^validate_password\.'
+            state: absent
+          failed_when: false
+
+        - name: Start and enable MySQL on RedHat
+          systemd:
+            name: mysqld
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mysql'
+        - ansible_os_family == 'RedHat'
+
+    - name: Linux | MySQL on Debian family
+      block:
+        - name: Install MySQL packages on Debian
+          apt:
+            name:
+              - mysql-server
+            state: present
+            update_cache: true
+
+        - name: Start and enable MySQL on Debian
+          service:
+            name: mysql
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mysql'
+        - ansible_os_family == 'Debian'
+
+    - name: Linux | MySQL on SUSE family
+      block:
+        - name: Display SUSE MySQL compatibility notice
+          debug:
+            msg: "Oracle MySQL is not currently available from verified package sources for this SUSE target. Proceeding with MariaDB as the MySQL-compatible engine for db_type=mysql on SUSE."
+
+        - name: Refresh zypper cache on SUSE for MySQL-compatible install
+          command: timeout 300 zypper --non-interactive --gpg-auto-import-keys refresh
+          changed_when: false
+
+        - name: Install MariaDB packages for MySQL-compatible use on SUSE
+          command: zypper --non-interactive install -y mariadb mariadb-client mariadb-tools
+          args:
+            creates: /usr/bin/mariadb
+
+        - name: Detect MySQL-compatible server binary path on SUSE
+          shell: "command -v mariadbd || command -v mysqld"
+          register: mysql_compatible_server_binary
+          changed_when: false
+
+        - name: Ensure MySQL-compatible data directory exists on SUSE
+          file:
+            path: /var/lib/mysql
+            state: directory
+            owner: mysql
+            group: mysql
+            mode: "0755"
+
+        - name: Initialize MySQL-compatible database on SUSE
+          command: "{{ mysql_compatible_server_binary.stdout }} --initialize-insecure --user=mysql --datadir=/var/lib/mysql"
+          args:
+            creates: /var/lib/mysql/ibdata1
+          failed_when: false
+
+        - name: Ensure MySQL-compatible system database tables exist on SUSE
+          command: mariadb-install-db --user=mysql --datadir=/var/lib/mysql
+          args:
+            creates: /var/lib/mysql/mysql
+
+        - name: Detect MySQL-compatible service name on SUSE
+          shell: "systemctl list-unit-files | awk '/^(mariadb|mysql)\\.service/ {print $1; exit}'"
+          register: mysql_compatible_service_name
+          changed_when: false
+
+        - name: Start and enable MySQL-compatible service on SUSE
+          systemd:
+            name: "{{ mysql_compatible_service_name.stdout | default('mariadb.service') }}"
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mysql'
+        - ansible_os_family == 'Suse'
+
+    - name: Linux | MariaDB on RedHat family
+      block:
+        - name: Install MariaDB packages on RedHat
+          dnf:
+            name:
+              - mariadb-server
+              - mariadb
+            state: present
+
+        - name: Start and enable MariaDB on RedHat
+          systemd:
+            name: mariadb
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mariadb'
+        - ansible_os_family == 'RedHat'
+
+    - name: Linux | MariaDB on Debian family
+      block:
+        - name: Install MariaDB packages on Debian
+          apt:
+            name:
+              - mariadb-server
+            state: present
+            update_cache: true
+
+        - name: Start and enable MariaDB on Debian
+          service:
+            name: mariadb
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mariadb'
+        - ansible_os_family == 'Debian'
+
+    - name: Linux | MariaDB on SUSE family
+      block:
+        - name: Refresh zypper cache on SUSE for MariaDB
+          command: timeout 300 zypper --non-interactive --gpg-auto-import-keys refresh
+          changed_when: false
+
+        - name: Install MariaDB packages on SUSE
+          command: zypper --non-interactive install -y mariadb mariadb-client mariadb-tools
+          args:
+            creates: /usr/bin/mariadb
+
+        - name: Detect MariaDB server binary path on SUSE
+          shell: "command -v mariadbd || command -v mysqld"
+          register: mariadb_server_binary
+          changed_when: false
+
+        - name: Ensure MariaDB data directory exists on SUSE
+          file:
+            path: /var/lib/mysql
+            state: directory
+            owner: mysql
+            group: mysql
+            mode: "0755"
+
+        - name: Initialize MariaDB database on SUSE
+          command: "{{ mariadb_server_binary.stdout }} --initialize-insecure --user=mysql --datadir=/var/lib/mysql"
+          args:
+            creates: /var/lib/mysql/ibdata1
+          failed_when: false
+
+        - name: Ensure MariaDB system database tables exist on SUSE
+          command: mariadb-install-db --user=mysql --datadir=/var/lib/mysql
+          args:
+            creates: /var/lib/mysql/mysql
+
+        - name: Detect MariaDB service name on SUSE
+          shell: "systemctl list-unit-files | awk '/^(mariadb|mysql)\\.service/ {print $1; exit}'"
+          register: mariadb_service_name
+          changed_when: false
+
+        - name: Start and enable MariaDB on SUSE
+          systemd:
+            name: "{{ mariadb_service_name.stdout | default('mariadb.service') }}"
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mariadb'
+        - ansible_os_family == 'Suse'
+
+    - name: Linux | MongoDB on RedHat family
+      block:
+        - name: Add MongoDB repository on RedHat
+          yum_repository:
+            name: mongodb-org-7.0
+            description: MongoDB Repository
+            baseurl: "https://repo.mongodb.org/yum/redhat/$releasever/mongodb-org/7.0/x86_64/"
+            gpgcheck: true
+            enabled: true
+            gpgkey: "https://pgp.mongodb.com/server-7.0.asc"
+
+        - name: Install MongoDB packages on RedHat
+          dnf:
+            name: mongodb-org
+            state: present
+
+        - name: Ensure MongoDB data directory exists
+          file:
+            path: "{{ data_dir }}"
+            state: directory
+            owner: mongod
+            group: mongod
+            mode: "0755"
+
+        - name: Configure MongoDB bind IP
+          lineinfile:
+            path: /etc/mongod.conf
+            regexp: "^  bindIp:"
+            line: "  bindIp: 0.0.0.0"
+
+        - name: Start and enable MongoDB on RedHat
+          systemd:
+            name: mongod
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mongodb'
+        - ansible_os_family == 'RedHat'
+
+    - name: Linux | MongoDB on Debian family
+      block:
+        - name: Install prerequisite packages on Debian
+          apt:
+            name:
+              - gnupg
+              - curl
+            state: present
+            update_cache: true
+
+        - name: Download MongoDB server 7.0 apt key on Debian
+          get_url:
+            url: "https://pgp.mongodb.com/server-7.0.asc"
+            dest: /usr/share/keyrings/mongodb-server-7.0.asc
+            mode: "0644"
+
+        - name: Dearmor MongoDB server 7.0 apt key on Debian
+          command: >-
+            gpg --dearmor -o /usr/share/keyrings/mongodb-server-7.0.gpg
+            /usr/share/keyrings/mongodb-server-7.0.asc
+          args:
+            creates: /usr/share/keyrings/mongodb-server-7.0.gpg
+
+        - name: Add MongoDB apt repository on Debian for Ubuntu 24+
+          apt_repository:
+            repo: "deb [ arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-7.0.gpg ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse"
+            state: present
+            filename: mongodb-org-7.0
+          when:
+            - ansible_distribution == 'Ubuntu'
+            - ansible_distribution_major_version | int >= 24
+
+        - name: Add MongoDB apt repository on Debian using native release
+          apt_repository:
+            repo: "deb [ arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-7.0.gpg ] https://repo.mongodb.org/apt/{{ ansible_distribution | lower }} {{ ansible_distribution_release }}/mongodb-org/7.0 multiverse"
+            state: present
+            filename: mongodb-org-7.0
+          when: not (ansible_distribution == 'Ubuntu' and ansible_distribution_major_version | int >= 24)
+
+        - name: Install MongoDB packages on Debian
+          apt:
+            name: mongodb-org
+            state: present
+            update_cache: true
+
+        - name: Start and enable MongoDB on Debian
+          service:
+            name: mongod
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mongodb'
+        - ansible_os_family == 'Debian'
+
+    - name: Linux | MongoDB on SUSE
+      block:
+        - name: Refresh zypper cache on SUSE for MongoDB
+          command: timeout 300 zypper --non-interactive --gpg-auto-import-keys refresh
+          changed_when: false
+
+        - name: Install MongoDB packages on SUSE
+          command: zypper --non-interactive install -y mongodb-org
+          args:
+            creates: /usr/bin/mongod
+
+        - name: Ensure MongoDB data directory exists on SUSE
+          file:
+            path: /var/lib/mongo
+            state: directory
+            owner: mongod
+            group: mongod
+            mode: "0755"
+
+        - name: Configure MongoDB bind IP on SUSE
+          lineinfile:
+            path: /etc/mongod.conf
+            regexp: '^\s*bindIp:\s*'
+            line: '  bindIp: 0.0.0.0'
+
+        - name: Start and enable MongoDB on SUSE
+          systemd:
+            name: mongod
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mongodb'
+        - ansible_os_family == 'Suse'
+
+    - name: Linux | Configure PostgreSQL database and user
+      block:
+        - name: Create PostgreSQL database
+          become_user: postgres
+          shell: psql -tc "SELECT 1 FROM pg_database WHERE datname='{{ db_name }}'" | grep -q 1 || psql -c "CREATE DATABASE {{ db_name }};"
+          changed_when: true
+
+        - name: Create PostgreSQL admin user
+          become_user: postgres
+          shell: |
+            psql -tc "SELECT 1 FROM pg_roles WHERE rolname='{{ db_admin_user }}'" | grep -q 1 || psql -c "CREATE USER {{ db_admin_user }} WITH PASSWORD '{{ db_admin_password }}';"
+            psql -c "ALTER USER {{ db_admin_user }} WITH PASSWORD '{{ db_admin_password }}';"
+            psql -c "GRANT ALL PRIVILEGES ON DATABASE {{ db_name }} TO {{ db_admin_user }};"
+          changed_when: true
+      when:
+        - platform == 'linux'
+        - db_type == 'postgresql'
+
+    - name: Linux | Configure MySQL database and user
+      block:
+        - name: Read MySQL temporary root password if present
+          shell: grep 'temporary password' /var/log/mysqld.log | tail -1 | awk '{print $NF}'
+          register: mysql_temp_password
+          changed_when: false
+          failed_when: false
+
+        - name: Generate a one-time MySQL bootstrap password for this run
+          set_fact:
+            mysql_bootstrap_password: "{{ lookup('ansible.builtin.password', '/dev/null chars=ascii_letters,digits length=16') }}Aa1!"
+          no_log: true
+
+        - name: Set MySQL root password using temporary password and relax policy
+          shell: |
+            # 1. Reset root with policy-compliant bootstrap password
+            mysql --connect-expired-password -u root -p'{{ mysql_temp_password.stdout }}' -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_bootstrap_password }}';"
+            # 2. Relax password policy or uninstall component
+            mysql -u root -p'{{ mysql_bootstrap_password }}' -e "UNINSTALL COMPONENT 'file://component_validate_password';" || true
+            mysql -u root -p'{{ mysql_bootstrap_password }}' -e "SET GLOBAL validate_password.policy=0; SET GLOBAL validate_password.length=4; SET GLOBAL validate_password.mixed_case_count=0; SET GLOBAL validate_password.number_count=0; SET GLOBAL validate_password.special_char_count=0;" || true
+            # 3. Set desired admin password
+            mysql -u root -p'{{ mysql_bootstrap_password }}' -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ db_admin_password }}';"
+          when: mysql_temp_password.stdout | length > 0
+          changed_when: true
+          failed_when: false
+
+        - name: Set MySQL root password if not yet set or blank
+          shell: |
+            mysql -u root -e "UNINSTALL COMPONENT 'file://component_validate_password';" || true
+            mysql -u root -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ db_admin_password }}';" || true
+          when: mysql_temp_password.stdout | length == 0
+          changed_when: false
+
+        - name: Create MySQL database
+          shell: |
+            mysql -u root -p'{{ db_admin_password }}' -e "CREATE DATABASE IF NOT EXISTS {{ db_name }};"
+          changed_when: true
+
+        - name: Create MySQL admin user
+          shell: |
+            mysql -u root -p'{{ db_admin_password }}' -e "CREATE USER IF NOT EXISTS '{{ db_admin_user }}'@'%' IDENTIFIED BY '{{ db_admin_password }}';"
+            mysql -u root -p'{{ db_admin_password }}' -e "GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_admin_user }}'@'%';"
+            mysql -u root -p'{{ db_admin_password }}' -e "FLUSH PRIVILEGES;"
+          changed_when: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mysql'
+
+    - name: Linux | Configure MariaDB database and user
+      block:
+        - name: Set MariaDB root password if needed
+          shell: |
+            mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ db_admin_password }}';" || true
+          changed_when: false
+
+        - name: Create MariaDB database
+          shell: |
+            mysql -u root -p'{{ db_admin_password }}' -e "CREATE DATABASE IF NOT EXISTS {{ db_name }};"
+          changed_when: true
+
+        - name: Create MariaDB admin user
+          shell: |
+            mysql -u root -p'{{ db_admin_password }}' -e "CREATE USER IF NOT EXISTS '{{ db_admin_user }}'@'%' IDENTIFIED BY '{{ db_admin_password }}';"
+            mysql -u root -p'{{ db_admin_password }}' -e "GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_admin_user }}'@'%';"
+            mysql -u root -p'{{ db_admin_password }}' -e "FLUSH PRIVILEGES;"
+          changed_when: true
+      when:
+        - platform == 'linux'
+        - db_type == 'mariadb'
+
+    - name: Linux | Configure MongoDB admin user
+      block:
+        - name: Create MongoDB admin user
+          shell: |
+            mongosh admin --eval "db.createUser({user: '{{ db_admin_user }}', pwd: '{{ db_admin_password }}', roles: [{role: 'root', db: 'admin'}]})"
+          register: mongodb_user_result
+          failed_when: mongodb_user_result.rc != 0 and ('already exists' not in (mongodb_user_result.stdout + mongodb_user_result.stderr))
+          changed_when: "'already exists' not in (mongodb_user_result.stdout + mongodb_user_result.stderr)"
+      when:
+        - platform == 'linux'
+        - db_type == 'mongodb'
+
+    - name: Linux | Cassandra on RedHat family
+      block:
+        - name: Install Java OpenJDK 11 for Cassandra
+          dnf:
+            name: java-11-openjdk-devel
+            state: present
+
+        - name: Add Apache Cassandra Yum repository
+          yum_repository:
+            name: cassandra
+            description: Apache Cassandra 4.1.x Repository
+            baseurl: https://redhat.cassandra.apache.org/41x/
+            gpgcheck: false
+            enabled: true
+
+        - name: Install Cassandra package
+          dnf:
+            name: cassandra
+            state: present
+
+        - name: Configure Cassandra bind address
+          lineinfile:
+            path: /etc/cassandra/conf/cassandra.yaml
+            regexp: '^rpc_address:'
+            line: "rpc_address: 0.0.0.0"
+
+        - name: Set broadcast_rpc_address (Cassandra refuses to start with rpc_address 0.0.0.0 without it)
+          lineinfile:
+            path: /etc/cassandra/conf/cassandra.yaml
+            regexp: '^#?\s*broadcast_rpc_address:'
+            line: "broadcast_rpc_address: {{ ansible_default_ipv4.address }}"
+          register: cassandra_bcast
+
+        - name: Start and enable Cassandra service
+          systemd:
+            name: cassandra
+            state: "{{ 'restarted' if cassandra_bcast.changed else 'started' }}"
+            enabled: true
+
+        - name: Wait for Cassandra to accept CQL connections on port 9042
+          wait_for:
+            host: 127.0.0.1
+            port: 9042
+            timeout: 240
+          register: cassandra_port
+          ignore_errors: true
+
+        - name: Read the Cassandra startup errors when port 9042 did not open
+          shell: "grep -E 'ERROR|Exception' /var/log/cassandra/system.log | tail -n 5 | cut -c1-400"
+          register: cassandra_log
+          changed_when: false
+          failed_when: false
+          when: cassandra_port.failed | default(false)
+
+        - name: Fail when Cassandra did not start
+          fail:
+            msg: |-
+              Cassandra is not listening on port 9042 after the service start.
+              Recent errors from /var/log/cassandra/system.log:
+              {{ cassandra_log.stdout | default('') }}
+          when: cassandra_port.failed | default(false)
+
+        - name: Check that the Cassandra node is Up/Normal
+          shell: "nodetool status | grep -q '^UN'"
+          register: cassandra_status
+          retries: 12
+          delay: 10
+          until: cassandra_status.rc == 0
+          changed_when: false
+
+        - name: Check whether the RHEL system Python exists for cqlsh
+          stat:
+            path: /usr/libexec/platform-python
+          register: platform_python
+
+        # cqlsh picks python3 from PATH, and a newer default python3 (3.12 on some images) breaks it with
+        # "No module named 'six.moves'". The RHEL system Python works, and cqlsh reads CQLSH_PYTHON.
+        - name: Make cqlsh use the RHEL system Python for every login shell
+          copy:
+            dest: /etc/profile.d/cassandra-cqlsh.sh
+            mode: "0644"
+            content: |
+              export CQLSH_PYTHON=/usr/libexec/platform-python
+          when: platform_python.stat.exists
+
+        - name: Check that cqlsh can connect (describe cluster)
+          shell: cqlsh -e "describe cluster"
+          environment:
+            CQLSH_PYTHON: /usr/libexec/platform-python
+          register: cqlsh_check
+          retries: 6
+          delay: 10
+          until: cqlsh_check.rc == 0
+          changed_when: false
+          when: platform_python.stat.exists
+      when:
+        - platform == 'linux'
+        - db_type == 'cassandra'
+        - ansible_os_family == 'RedHat'
+
+    - name: Linux | Cassandra on Debian family
+      block:
+        - name: Install Java OpenJDK for Cassandra on Debian
+          apt:
+            name: openjdk-11-jre-headless
+            state: present
+            update_cache: true
+
+        - name: Add Apache Cassandra Apt repository
+          apt_repository:
+            repo: "deb https://debian.cassandra.apache.org 41x main"
+            state: present
+            filename: cassandra
+
+        - name: Install Cassandra on Debian
+          apt:
+            name: cassandra
+            state: present
+            update_cache: true
+
+        - name: Start and enable Cassandra on Debian
+          service:
+            name: cassandra
+            state: started
+            enabled: true
+      when:
+        - platform == 'linux'
+        - db_type == 'cassandra'
+        - ansible_os_family == 'Debian'
+
+    - name: Linux | Oracle Database Free 23ai on RedHat family
+      block:
+        - name: Check for pre-existing local Oracle RPM packages in /opt
+          stat:
+            path: "{{ item }}"
+          register: local_oracle_packages
+          loop:
+            - /opt/oracle-preinstall.rpm
+            - /opt/oracle-database-free.rpm
+            - /opt/oracle-database-free-23ai-1.0-1.el8.x86_64.rpm
+
+        - name: Download Oracle Preinstallation RPM if URL provided and not present locally
+          get_url:
+            url: "{{ oracle_preinstall_url }}"
+            dest: /tmp/oracle-preinstall.rpm
+            mode: "0644"
+            timeout: 120
+          when:
+            - oracle_preinstall_url | length > 0
+            - not (local_oracle_packages.results[0].stat.exists | default(false))
+
+        - name: Install Oracle OS prerequisites from available repos
+          dnf:
+            name:
+              - libaio
+              - libnsl
+              - libnsl2
+              - bc
+              - binutils
+              - glibc-devel
+              - ksh
+              - smartmontools
+              - sysstat
+              - tar
+            state: present
+          ignore_errors: true
+
+        - name: Install Oracle Preinstallation RPM (with nodeps fallback)
+          shell: |
+            TARGET_RPM="{{ '/opt/oracle-preinstall.rpm' if (local_oracle_packages.results[0].stat.exists | default(false)) else '/tmp/oracle-preinstall.rpm' }}"
+            if [ -f "$TARGET_RPM" ]; then
+              dnf localinstall -y --nogpgcheck "$TARGET_RPM" || rpm -Uvh --nodeps "$TARGET_RPM" || true
+            fi
+          args:
+            creates: /etc/security/limits.d/oracle-database-preinstall-23ai.conf
+          ignore_errors: true
+
+        - name: Download Oracle Database RPM if URL provided and not present locally
+          get_url:
+            url: "{{ oracle_installer_url }}"
+            dest: /tmp/oracle-database-free.rpm
+            mode: "0644"
+            timeout: 900
+          when:
+            - oracle_installer_url | length > 0
+            - not (local_oracle_packages.results[1].stat.exists | default(false))
+            - not (local_oracle_packages.results[2].stat.exists | default(false))
+
+        - name: Install Oracle Database RPM (with nodeps fallback)
+          shell: |
+            TARGET_RPM="{{
+              '/opt/oracle-database-free.rpm' if (local_oracle_packages.results[1].stat.exists | default(false))
+              else ('/opt/oracle-database-free-23ai-1.0-1.el8.x86_64.rpm' if (local_oracle_packages.results[2].stat.exists | default(false))
+              else '/tmp/oracle-database-free.rpm')
+            }}"
+            timeout 1800 dnf localinstall -y --nogpgcheck "$TARGET_RPM" || timeout 1800 rpm -Uvh --nodeps "$TARGET_RPM"
+          args:
+            creates: /etc/init.d/oracle-free-23ai
+          async: 2400
+          poll: 15
+
+        - name: Check if Oracle database is already configured
+          stat:
+            path: /opt/oracle/oradata/FREE
+          register: oracle_db_dir
+
+        - name: Install pexpect on target (required by the expect module)
+          dnf:
+            name: python3-pexpect
+            state: present
+          when: not oracle_db_dir.stat.exists
+
+        - name: Silently configure Oracle Database
+          expect:
+            command: /etc/init.d/oracle-free-23ai configure
+            responses:
+              '(?i)password.*:':
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+                - "{{ db_admin_password }}"
+            timeout: 1800
+          when: not oracle_db_dir.stat.exists
+          changed_when: true
+          register: oracle_configure
+          ignore_errors: true
+          no_log: true
+
+        - name: Show Oracle configure result (password masked)
+          debug:
+            msg:
+              failed: "{{ oracle_configure.failed | default(false) }}"
+              rc: "{{ oracle_configure.rc | default('n/a') }}"
+              msg: "{{ oracle_configure.msg | default('') | replace(db_admin_password, '***') }}"
+              stdout: "{{ oracle_configure.stdout | default('') | replace(db_admin_password, '***') }}"
+              stderr: "{{ oracle_configure.stderr | default('') | replace(db_admin_password, '***') }}"
+          when: not oracle_db_dir.stat.exists
+
+        - name: Fail if Oracle configure failed
+          fail:
+            msg: "Oracle configure failed, see the previous task output."
+          when:
+            - not oracle_db_dir.stat.exists
+            - oracle_configure.failed | default(false)
+
+        - name: Create systemd unit for Oracle Database (RPM ships only an init script)
+          copy:
+            dest: /etc/systemd/system/oracle-free-23ai.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Oracle Database Free 23ai
+              After=network.target
+
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              ExecStart=/etc/init.d/oracle-free-23ai start
+              ExecStop=/etc/init.d/oracle-free-23ai stop
+              TimeoutSec=600
+
+              [Install]
+              WantedBy=multi-user.target
+
+        - name: Start and enable Oracle Database service
+          systemd:
+            name: oracle-free-23ai
+            state: started
+            enabled: true
+            daemon_reload: true
+      when:
+        - platform == 'linux'
+        - db_type == 'oracle'
+        - oracle_release not in oracle_release_map
+        - ansible_os_family == 'RedHat'
+
+    # Selected with the survey/extra var oracle_db_version=19c or 21c. The 3 GB installer ZIP is not in git: the
+    # target pulls it from the file server with sshpass scp (same as install_stap_*.yml), using the AWX
+    # credential that injects source_ssh_password. Optional vars: source_host, source_user,
+    # source_installer_path, oracle_zip_file, oracle_zip_sha256_value, oracle_pdb, oracle_edition_name.
+    - name: Linux | Oracle Database 19c / 21c on RedHat family (separate from Free 23ai)
+      block:
+        - name: Validate database inputs (Oracle rejects other characters in the password)
+          assert:
+            that:
+              - db_name is match('^[A-Za-z][A-Za-z0-9]{0,7}$')
+              - db_admin_password is match('^[A-Za-z0-9_]{8,30}$')
+              - db_admin_password is match('.*[A-Z].*')
+              - db_admin_password is match('.*[a-z].*')
+              - db_admin_password is match('.*[0-9].*')
+            fail_msg: >-
+              db_name must be 1-8 letters/digits starting with a letter (it becomes the SID).
+              db_admin_password must be 8-30 characters using only letters, digits and underscore,
+              with at least one uppercase letter, one lowercase letter and one digit.
+
+        - name: Require a RedHat-family x86_64 target
+          assert:
+            that:
+              - ansible_os_family == 'RedHat'
+              - ansible_architecture == 'x86_64'
+            fail_msg: "Oracle {{ oracle_release }} automation supports RedHat-family x86_64 Linux only."
+
+        - name: Display installation parameters
+          debug:
+            msg: |
+              Oracle {{ oracle_release }} installation parameters
+              ===================================================
+              Target: {{ ansible_host }} ({{ ansible_distribution }} {{ ansible_distribution_version }})
+              SID / global name: {{ oracle_sid }}
+              PDB: {{ oracle_pdb_name }}
+              Edition: {{ oracle_edition }}
+              ORACLE_HOME: {{ oracle_home }}
+              Data directory: {{ oracle_data_dir }}
+              Installer ZIP: {{ oracle_zip_path }}
+
+        - name: Check whether the software install already completed
+          stat:
+            path: "{{ oracle_home }}/.runinstaller_done"
+          register: sw_done
+
+        - name: Check whether something already listens on port 1521
+          shell: "ss -ltn | grep -q ':1521 '"
+          register: port_1521
+          changed_when: false
+          failed_when: false
+
+        - name: Fail early when port 1521 is taken by another database (for example Oracle Free 23ai)
+          fail:
+            msg: >-
+              Port 1521 is already in use on this host. Oracle {{ oracle_release }} needs a machine without another
+              Oracle listener (such as Oracle Database Free 23ai). Use a clean target.
+          when:
+            - not sw_done.stat.exists
+            - port_1521.rc == 0
+
+        - name: Check that the host name resolves (Oracle installers need it)
+          shell: "getent hosts $(hostname -f) || getent hosts $(hostname)"
+          register: hostname_check
+          changed_when: false
+          failed_when: false
+
+        - name: Add the host name to /etc/hosts when it does not resolve
+          lineinfile:
+            path: /etc/hosts
+            line: "{{ ansible_default_ipv4.address }} {{ ansible_fqdn }} {{ ansible_hostname }}"
+            regexp: "^{{ ansible_default_ipv4.address | regex_escape }}\\s"
+          when: hostname_check.rc != 0
+
+        - name: Install OS prerequisites (packages missing from the repos are skipped)
+          shell: >-
+            dnf install -y --setopt=strict=0 bc binutils elfutils-libelf elfutils-libelf-devel
+            fontconfig-devel glibc glibc-devel ksh libaio libaio-devel libX11 libXau libXi
+            libXrender libXtst libgcc libnsl libnsl2 libstdc++ libstdc++-devel libxcb
+            libxcrypt-compat make policycoreutils smartmontools sysstat unzip
+          register: os_packages
+          changed_when: "'Installed:' in os_packages.stdout"
+
+        - name: Create Oracle groups
+          group:
+            name: "{{ item }}"
+            state: present
+          loop:
+            - oinstall
+            - dba
+
+        - name: Create the oracle user
+          user:
+            name: oracle
+            group: oinstall
+            groups: dba
+            shell: /bin/bash
+            create_home: true
+            state: present
+
+        - name: Set kernel parameters for Oracle
+          copy:
+            dest: /etc/sysctl.d/97-oracle-database-sysctl.conf
+            mode: "0644"
+            content: |
+              fs.aio-max-nr = 1048576
+              fs.file-max = 6815744
+              kernel.shmall = 1073741824
+              kernel.shmmax = 4398046511104
+              kernel.shmmni = 4096
+              kernel.sem = 250 32000 100 128
+              net.ipv4.ip_local_port_range = 9000 65500
+              net.core.rmem_default = 262144
+              net.core.rmem_max = 4194304
+              net.core.wmem_default = 262144
+              net.core.wmem_max = 1048576
+          register: sysctl_file
+
+        - name: Apply kernel parameters
+          command: sysctl -p /etc/sysctl.d/97-oracle-database-sysctl.conf
+          when: sysctl_file.changed
+
+        - name: Set shell limits for the oracle user
+          copy:
+            dest: /etc/security/limits.d/oracle-database.conf
+            mode: "0644"
+            content: |
+              oracle soft nofile 1024
+              oracle hard nofile 65536
+              oracle soft nproc 16384
+              oracle hard nproc 16384
+              oracle soft stack 10240
+              oracle hard stack 32768
+
+        - name: Create Oracle directories
+          file:
+            path: "{{ item }}"
+            state: directory
+            owner: oracle
+            group: oinstall
+            mode: "0775"
+          loop:
+            - "{{ oracle_base }}"
+            - "{{ oracle_home }}"
+            - "{{ oracle_inventory }}"
+            - "{{ oracle_data_dir }}"
+
+        - name: Check free disk space under /u01 (ZIP, software and database need about 20 GB)
+          shell: "df -BG --output=avail /u01/app | tail -1 | tr -dc '0-9'"
+          register: free_gb
+          changed_when: false
+
+        - name: Fail when there is not enough disk space
+          fail:
+            msg: "Only {{ free_gb.stdout }} GB free on the filesystem holding /u01. Oracle {{ oracle_release }} needs about 20 GB."
+          when:
+            - not sw_done.stat.exists
+            - free_gb.stdout | int < 20
+
+        - name: Check whether the installer ZIP is already on the target
+          stat:
+            path: "{{ oracle_zip_path }}"
+            get_checksum: false
+          register: zip_stat
+          when: not sw_done.stat.exists
+
+        - name: Require the file server credential when the installer ZIP must be fetched
+          assert:
+            that:
+              - source_ssh_password is defined
+              - source_ssh_password | length > 0
+            fail_msg: "Injected credential variable missing: source_ssh_password (file server password for {{ file_server_user }}@{{ file_server_host }})"
+          when:
+            - not sw_done.stat.exists
+            - not zip_stat.stat.exists
+
+        - name: Install sshpass on the target when it is missing (needed for the scp step)
+          shell: "command -v sshpass >/dev/null 2>&1 || dnf install -y sshpass"
+          register: sshpass_install
+          changed_when: "'Installed' in sshpass_install.stdout"
+          failed_when: false
+          when:
+            - not sw_done.stat.exists
+            - not zip_stat.stat.exists
+
+        - name: Check that sshpass is available on the target
+          shell: "command -v sshpass"
+          register: sshpass_check
+          changed_when: false
+          failed_when: false
+          when:
+            - not sw_done.stat.exists
+            - not zip_stat.stat.exists
+
+        - name: Fail when sshpass is not available on the target
+          fail:
+            msg: >-
+              sshpass is not installed on the target and could not be installed from its repositories
+              (it is usually in EPEL). Install sshpass on the target, or copy the ZIP to
+              {{ oracle_zip_path }} on the target first.
+          when:
+            - not sw_done.stat.exists
+            - not zip_stat.stat.exists
+            - sshpass_check.rc != 0
+
+        - name: Write the file server password to a temporary 0600 file (keeps it off command lines and out of -vvv logs)
+          copy:
+            dest: /root/.oracle19c_scp_pw
+            content: "{{ source_ssh_password }}"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+          when:
+            - not sw_done.stat.exists
+            - not zip_stat.stat.exists
+
+        - name: Copy the {{ oracle_release }} installer ZIP from the file server to the target via scp
+          # scp -O (legacy protocol) exists only in OpenSSH 8.7 and newer (RHEL 9); OpenSSH 8.0 on RHEL 8
+          # rejects it as an unknown option and already uses the legacy protocol, so the flag is added only when accepted.
+          shell: |
+            SCP_O="-O"
+            scp -O 2>&1 | grep -qi "unknown option" && SCP_O=""
+            sshpass -f /root/.oracle19c_scp_pw \
+              scp $SCP_O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 \
+              {{ file_server_user }}@{{ file_server_host }}:{{ file_server_path }} \
+              {{ oracle_zip_path }} > /var/tmp/oracle19c_scp.log 2>&1
+          args:
+            executable: /bin/bash
+            creates: "{{ oracle_zip_path }}"
+          async: 3600
+          poll: 15
+          register: scp_result
+          ignore_errors: true
+          when:
+            - not sw_done.stat.exists
+            - not zip_stat.stat.exists
+
+        - name: Remove the temporary password file
+          file:
+            path: /root/.oracle19c_scp_pw
+            state: absent
+
+        - name: Read the scp log when the copy failed
+          shell: "grep -v '^\\*' /var/tmp/oracle19c_scp.log | grep -v '^$' | tail -n 8 2>&1; ls -lh {{ oracle_zip_path }} 2>&1; df -h /opt 2>&1"
+          register: scp_log
+          changed_when: false
+          failed_when: false
+          when: scp_result.failed | default(false)
+
+        - name: Fail with the scp error
+          fail:
+            msg: |-
+              Copying the installer ZIP from {{ file_server_user }}@{{ file_server_host }}:{{ file_server_path }} failed.
+              Output from the target:
+              {{ scp_log.stdout | default('') }}
+              {{ scp_result.msg | default('') }}
+          when: scp_result.failed | default(false)
+
+        - name: Re-check the installer ZIP with its checksum
+          stat:
+            path: "{{ oracle_zip_path }}"
+            checksum_algorithm: sha256
+            get_checksum: true
+          register: zip_final
+          when: not sw_done.stat.exists
+
+        - name: Fail with instructions when the installer ZIP is missing or damaged
+          fail:
+            msg: >-
+              Installer ZIP not found or checksum mismatch at {{ oracle_zip_path }} on the target.
+              It is fetched from {{ file_server_user }}@{{ file_server_host }}:{{ file_server_path }}.
+              Check that the file exists there and is complete. Expected sha256 {{ oracle_zip_sha256 | default('(not set)', true) }}.
+          when:
+            - not sw_done.stat.exists
+            - (not zip_final.stat.exists) or (oracle_zip_sha256 | length > 0 and zip_final.stat.checksum | default('') != oracle_zip_sha256)
+
+        - name: Show the installer ZIP checksum when no expected checksum is configured
+          debug:
+            msg: "No expected sha256 is set for {{ oracle_release }}; checksum not verified. Actual sha256: {{ zip_final.stat.checksum | default('n/a') }}"
+          when:
+            - not sw_done.stat.exists
+            - oracle_zip_sha256 | length == 0
+
+        - name: Make the ZIP readable by the oracle user
+          file:
+            path: "{{ oracle_zip_path }}"
+            mode: "0644"
+          when: not sw_done.stat.exists
+
+        - name: Unzip the {{ oracle_release }} software into ORACLE_HOME
+          shell: >-
+            runuser -u oracle -- unzip -oq {{ oracle_zip_path }} -d {{ oracle_home }}
+            && touch {{ oracle_home }}/.unzip_done
+          args:
+            creates: "{{ oracle_home }}/.unzip_done"
+          async: 3600
+          poll: 15
+          when: not sw_done.stat.exists
+
+        - name: Check that the unzip produced a usable ORACLE_HOME
+          stat:
+            path: "{{ oracle_home }}/runInstaller"
+          register: runinstaller_stat
+          when: not sw_done.stat.exists
+
+        - name: Show the ORACLE_HOME contents when the unzip result looks wrong
+          shell: "ls -la {{ oracle_home }} | head -30; ls -ld {{ oracle_home }}; df -h /u01"
+          register: oracle_home_listing
+          changed_when: false
+          failed_when: false
+          when:
+            - not sw_done.stat.exists
+            - not runinstaller_stat.stat.exists
+
+        - name: Fail when the unzip did not produce runInstaller
+          fail:
+            msg: |-
+              {{ oracle_home }}/runInstaller was not found after unzipping {{ oracle_zip_path }}.
+              {{ oracle_home_listing.stdout | default('') }}
+          when:
+            - not sw_done.stat.exists
+            - not runinstaller_stat.stat.exists
+
+        - name: Check whether the 19.3 makefile needing the link workaround exists
+          stat:
+            path: "{{ oracle_home }}/sysman/lib/ins_emagent.mk"
+          register: emagent_mk
+          when: not sw_done.stat.exists
+
+        - name: Work around the 19.3 link error on RHEL 8 and newer (ins_emagent.mk needs -lnnz19)
+          shell: |
+            F={{ oracle_home }}/sysman/lib/ins_emagent.mk
+            grep -q 'MK_EMAGENT_NMECTL) -lnnz19' "$F" && exit 0
+            sed -i 's/\$(MK_EMAGENT_NMECTL)/\$(MK_EMAGENT_NMECTL) -lnnz19/g' "$F"
+          changed_when: false
+          when:
+            - not sw_done.stat.exists
+            - ansible_distribution_major_version | int >= 8
+            - emagent_mk.stat.exists
+
+        - name: Work around the missing libpthread_nonshared.a on RHEL 9 and newer (glibc 2.34 merged libpthread into libc)
+          shell: ar rc /usr/lib64/libpthread_nonshared.a
+          args:
+            creates: /usr/lib64/libpthread_nonshared.a
+          when:
+            - not sw_done.stat.exists
+            - ansible_distribution_major_version | int >= 9
+
+        - name: Write the software install response file
+          copy:
+            dest: /tmp/db_install_19c.rsp
+            owner: oracle
+            group: oinstall
+            mode: "0600"
+            content: |
+              oracle.install.responseFileVersion=/oracle/install/rspfmt_dbinstall_response_schema_v{{ oracle_rel.version }}
+              oracle.install.option=INSTALL_DB_SWONLY
+              UNIX_GROUP_NAME=oinstall
+              INVENTORY_LOCATION={{ oracle_inventory }}
+              ORACLE_HOME={{ oracle_home }}
+              ORACLE_BASE={{ oracle_base }}
+              oracle.install.db.InstallEdition={{ oracle_edition }}
+              oracle.install.db.OSDBA_GROUP=dba
+              oracle.install.db.OSOPER_GROUP=dba
+              oracle.install.db.OSBACKUPDBA_GROUP=dba
+              oracle.install.db.OSDGDBA_GROUP=dba
+              oracle.install.db.OSKMDBA_GROUP=dba
+              oracle.install.db.OSRACDBA_GROUP=dba
+              SECURITY_UPDATES_VIA_MYORACLESUPPORT=false
+              DECLINE_SECURITY_UPDATES=true
+          when: not sw_done.stat.exists
+
+        - name: Install Oracle {{ oracle_release }} software (runInstaller exit code 6 means completed with warnings)
+          shell: |
+            cd /tmp
+            runuser -u oracle -- env HOME=/home/oracle CV_ASSUME_DISTID=OL8 ORACLE_HOME={{ oracle_home }} ORACLE_BASE={{ oracle_base }} \
+              {{ oracle_home }}/runInstaller -silent -ignorePrereqFailure -waitforcompletion \
+              -responseFile /tmp/db_install_19c.rsp > /var/tmp/oracle19c_runinstaller.log 2>&1
+            rc=$?
+            if [ $rc -eq 0 ] || [ $rc -eq 6 ]; then
+              touch {{ oracle_home }}/.runinstaller_installed
+              exit 0
+            fi
+            exit $rc
+          args:
+            creates: "{{ oracle_home }}/.runinstaller_installed"
+          async: 3600
+          poll: 15
+          register: runinstaller_result
+          ignore_errors: true
+          when: not sw_done.stat.exists
+
+        - name: Read the runInstaller output when the install failed
+          shell: |
+            echo "--- compiler/linker errors from make.log ---"
+            grep -hE "Error|error:|undefined reference|cannot find|ld:|\*\*\*" {{ oracle_home }}/install/make.log 2>/dev/null | tail -n 20
+            echo "--- FATAL lines from runInstaller ---"
+            grep -hE "FATAL|ERROR" /var/tmp/oracle19c_runinstaller.log 2>&1 | cut -c1-400
+            echo "--- installActions log (last 15 lines) ---"
+            ls -t {{ oracle_inventory }}/logs/installActions*.log /tmp/InstallActions*/installActions*.log /tmp/OraInstall*/installActions*.log 2>/dev/null | head -1 | xargs -r tail -n 15
+          register: runinstaller_log
+          changed_when: false
+          failed_when: false
+          when: runinstaller_result.failed | default(false)
+
+        - name: Fail with the runInstaller error
+          fail:
+            msg: |-
+              Oracle {{ oracle_release }} runInstaller failed (rc={{ runinstaller_result.rc | default('n/a') }}).
+              {{ runinstaller_log.stdout | default('') }}
+          when: runinstaller_result.failed | default(false)
+
+        - name: Run the root scripts
+          shell: |
+            yes '' | {{ oracle_inventory }}/orainstRoot.sh
+            yes '' | {{ oracle_home }}/root.sh
+            touch {{ oracle_home }}/.runinstaller_done
+          args:
+            creates: "{{ oracle_home }}/.runinstaller_done"
+          async: 900
+          poll: 10
+          when: not sw_done.stat.exists
+
+        - name: Remove the software install response file
+          file:
+            path: /tmp/db_install_19c.rsp
+            state: absent
+
+        - name: Create the listener on port 1521
+          shell: >-
+            runuser -u oracle -- env ORACLE_HOME={{ oracle_home }} ORACLE_BASE={{ oracle_base }}
+            {{ oracle_home }}/bin/netca -silent -responseFile {{ oracle_home }}/assistants/netca/netca.rsp
+          args:
+            creates: "{{ oracle_home }}/network/admin/listener.ora"
+          async: 600
+          poll: 10
+
+        - name: Check whether the database already exists
+          shell: "grep -q '^{{ oracle_sid }}:' /etc/oratab"
+          register: db_exists
+          changed_when: false
+          failed_when: false
+
+        - name: Write the database password to a temporary 0600 file (keeps it out of -vvv async logs)
+          copy:
+            dest: /root/.oracle_db_pw
+            content: "{{ db_admin_password }}"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+          when: db_exists.rc != 0
+
+        - name: Create the {{ oracle_release }} container database with dbca
+          shell: |
+            ORA_PW=$(cat /root/.oracle_db_pw); rm -f /root/.oracle_db_pw
+            timeout 3600 runuser -u oracle -- env ORACLE_HOME={{ oracle_home }} ORACLE_BASE={{ oracle_base }} \
+              {{ oracle_home }}/bin/dbca -silent -createDatabase \
+              -templateName General_Purpose.dbc \
+              -gdbName {{ oracle_sid }} -sid {{ oracle_sid }} \
+              -responseFile NO_VALUE -characterSet AL32UTF8 \
+              -sysPassword "$ORA_PW" -systemPassword "$ORA_PW" \
+              -createAsContainerDatabase true -numberOfPDBs 1 \
+              -pdbName {{ oracle_pdb_name }} -pdbAdminPassword "$ORA_PW" \
+              -databaseType MULTIPURPOSE -automaticMemoryManagement false \
+              -storageType FS -datafileDestination {{ oracle_data_dir }} \
+              -redoLogFileSize 50 -emConfiguration NONE -ignorePreReqs
+          register: dbca_result
+          async: 3900
+          poll: 30
+          no_log: true
+          when: db_exists.rc != 0
+
+        - name: Mark the database to start automatically
+          lineinfile:
+            path: /etc/oratab
+            regexp: "^{{ oracle_sid }}:"
+            line: "{{ oracle_sid }}:{{ oracle_home }}:Y"
+
+        - name: Open all pluggable databases and save their state so they open after a restart
+          shell: |
+            runuser -u oracle -- env ORACLE_HOME={{ oracle_home }} ORACLE_SID={{ oracle_sid }} {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+            alter pluggable database all open;
+            alter pluggable database all save state;
+            exit
+            EOF
+          changed_when: false
+
+        - name: Create a systemd unit that starts and stops the database with dbstart and dbshut
+          copy:
+            dest: /etc/systemd/system/oracle-{{ oracle_release }}.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Oracle Database {{ oracle_release }}
+              After=network.target
+
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              User=oracle
+              Group=oinstall
+              Environment=ORACLE_HOME={{ oracle_home }}
+              Environment=ORACLE_SID={{ oracle_sid }}
+              ExecStart={{ oracle_home }}/bin/dbstart {{ oracle_home }}
+              ExecStop={{ oracle_home }}/bin/dbshut {{ oracle_home }}
+              TimeoutSec=900
+
+              [Install]
+              WantedBy=multi-user.target
+
+        - name: Enable the Oracle {{ oracle_release }} service
+          systemd:
+            name: oracle-{{ oracle_release }}
+            enabled: true
+            daemon_reload: true
+
+        - name: Verify the database and the pluggable database are open read write
+          shell: |
+            runuser -u oracle -- env ORACLE_HOME={{ oracle_home }} ORACLE_SID={{ oracle_sid }} {{ oracle_home }}/bin/sqlplus -s / as sysdba <<'EOF'
+            set heading off feedback off pagesize 0
+            select name || ' ' || open_mode from v$database;
+            select name || ' ' || open_mode from v$pdbs;
+            exit
+            EOF
+          register: db_check
+          changed_when: false
+
+        - name: Fail when the databases are not open read write
+          fail:
+            msg: "Oracle {{ oracle_release }} check failed. Output: {{ db_check.stdout }}"
+          when: >-
+            ((oracle_sid ~ ' READ WRITE') not in db_check.stdout)
+            or ((oracle_pdb_name ~ ' READ WRITE') not in db_check.stdout)
+
+        - name: Installation summary
+          debug:
+            msg: |
+              Oracle Database {{ oracle_release }} installed on {{ ansible_host }}
+              Container database: {{ oracle_sid }}   Pluggable database: {{ oracle_pdb_name }}
+              Connect: {{ ansible_host }}:1521/{{ oracle_pdb_name }}
+              Users: sys (as sysdba), system, pdbadmin with the survey password
+              ORACLE_HOME: {{ oracle_home }}
+      when:
+        - platform == 'linux'
+        - db_type == 'oracle'
+        - oracle_release in oracle_release_map
+        - ansible_os_family == 'RedHat'
+
+    # IBM Db2 11.5 / 12.1 (x86_64). The media are the universal fix pack images on the file server
+    # (/opt/db2/<release>/v<version>_linuxx64_universal_fixpack.tar.gz); they contain db2_install and db2setup.
+    # The target pulls the archive with the same sshpass scp method and source_ssh_password credential as Oracle and
+    # Informix, unless db2_package_url is set. db_admin_user is ignored; db_admin_password becomes the OS password
+    # of the instance owner (db2inst1). 12.1 needs RHEL 9.4+ (11.5.9 supports RHEL 8.1+ and 9.2+).
+    - name: Linux | IBM Db2 on RedHat family
+      vars:
+        db2_inst: db2inst1
+        db2_fenced: db2fenc1
+        db2_dir: "{{ db2_rel.dir }}"
+        db2_tar: "{{ db2_tar_file | default(db2_rel.tar) }}"
+        db2_tar_src: "{{ source_installer_path | default(db2_tar) }}"
+        db2_tar_sha: "{{ db2_tar_sha256 | default(db2_rel.sha256) }}"
+        db2_dbname: "{{ db_name | upper }}"
+        db2_tcp_port: 50000
+        db2_media_dir: /var/tmp/db2_media
+      block:
+        - name: Validate the Db2 release selector and database name
+          assert:
+            that:
+              - db2_release in db2_release_map
+              - db_name is match('^[A-Za-z][A-Za-z0-9]{0,7}$')
+              - not (db_name | upper is match('^(SYS|DBM|IBM)'))
+              - (db2_release != '12.1') or (ansible_distribution_major_version | int >= 9)
+            fail_msg: >-
+              Db2 inputs are not valid: db2_db_version '{{ db2_release }}' must be 11.5 or 12.1 (12.1 needs RHEL 9.4 or newer);
+              the database name '{{ db_name }}' must be 1 to 8 letters or digits, start with a letter,
+              and not start with SYS, DBM or IBM.
+
+        - name: Check whether Db2 is already installed
+          stat:
+            path: "{{ db2_dir }}/bin/db2"
+          register: db2_installed
+
+        - name: Install Db2 OS prerequisites
+          dnf:
+            name:
+              - libaio
+              - numactl
+              - numactl-libs
+              - libstdc++
+              - pam
+              - ksh
+              - perl
+              - perl-Net-Ping
+              - libxcrypt-compat
+              - binutils
+              - tar
+              - file
+              - iproute
+            state: present
+            skip_broken: true
+          when: not db2_installed.stat.exists
+
+        - name: Check whether the Db2 media is already on the target
+          stat:
+            path: "{{ db2_tar }}"
+            get_checksum: false
+          register: db2_tar_stat
+          when: not db2_installed.stat.exists
+
+        - name: Create the Db2 media directory on the target
+          file:
+            path: "{{ db2_tar | dirname }}"
+            state: directory
+            mode: "0755"
+          when: not db2_installed.stat.exists
+
+        - name: Download the Db2 media from db2_package_url
+          get_url:
+            url: "{{ db2_installer_url }}"
+            dest: "{{ db2_tar }}"
+            mode: "0644"
+          when:
+            - not db2_installed.stat.exists
+            - not db2_tar_stat.stat.exists
+            - db2_installer_url | length > 0
+
+        - name: Require the file server credential when the Db2 media must be fetched
+          assert:
+            that:
+              - source_ssh_password is defined
+              - source_ssh_password | length > 0
+            fail_msg: "Injected credential variable missing: source_ssh_password (file server password for {{ file_server_user }}@{{ file_server_host }})"
+          when:
+            - not db2_installed.stat.exists
+            - not db2_tar_stat.stat.exists
+            - db2_installer_url | length == 0
+
+        - name: Install sshpass on the target when it is missing (needed for the scp step)
+          shell: "command -v sshpass >/dev/null 2>&1 || dnf install -y sshpass"
+          register: db2_sshpass
+          changed_when: "'Installed' in db2_sshpass.stdout"
+          failed_when: false
+          when:
+            - not db2_installed.stat.exists
+            - not db2_tar_stat.stat.exists
+            - db2_installer_url | length == 0
+
+        - name: Write the file server password to a temporary 0600 file (keeps it off command lines and out of -vvv logs)
+          copy:
+            dest: /root/.db2_scp_pw
+            content: "{{ source_ssh_password }}"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+          when:
+            - not db2_installed.stat.exists
+            - not db2_tar_stat.stat.exists
+            - db2_installer_url | length == 0
+
+        - name: Copy the Db2 media from the file server to the target via scp
+          # scp -O exists only in OpenSSH 8.7 and newer; OpenSSH 8.0 on RHEL 8 rejects it as an unknown option.
+          shell: |
+            SCP_O="-O"
+            scp -O 2>&1 | grep -qi "unknown option" && SCP_O=""
+            sshpass -f /root/.db2_scp_pw \
+              scp $SCP_O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 \
+              {{ file_server_user }}@{{ file_server_host }}:{{ db2_tar_src }} \
+              {{ db2_tar }} > /var/tmp/db2_scp.log 2>&1
+          args:
+            executable: /bin/bash
+            creates: "{{ db2_tar }}"
+          async: 3600
+          poll: 10
+          register: db2_scp
+          ignore_errors: true
+          when:
+            - not db2_installed.stat.exists
+            - not db2_tar_stat.stat.exists
+            - db2_installer_url | length == 0
+
+        - name: Remove the temporary password file
+          file:
+            path: /root/.db2_scp_pw
+            state: absent
+
+        - name: Read the scp log when the copy failed
+          shell: "grep -v '^$' /var/tmp/db2_scp.log | tail -n 8 2>&1; ls -lh {{ db2_tar }} 2>&1; df -h {{ db2_tar | dirname }} 2>&1 | tail -n 1"
+          register: db2_scp_log
+          changed_when: false
+          failed_when: false
+          when: db2_scp.failed | default(false)
+
+        - name: Fail with the scp error
+          fail:
+            msg: |-
+              Copying the Db2 media from {{ file_server_user }}@{{ file_server_host }}:{{ db2_tar_src }} failed.
+              {{ db2_scp_log.stdout | default('') }}
+              {{ db2_scp.msg | default('') }}
+          when: db2_scp.failed | default(false)
+
+        - name: Checksum the Db2 media
+          stat:
+            path: "{{ db2_tar }}"
+            checksum_algorithm: sha256
+            get_checksum: true
+          register: db2_tar_final
+          when: not db2_installed.stat.exists
+
+        - name: Fail when the Db2 media checksum does not match
+          fail:
+            msg: >-
+              {{ db2_tar }} is missing or its sha256 ({{ db2_tar_final.stat.checksum | default('n/a') }})
+              is not the expected {{ db2_tar_sha }}. Delete the file and rerun, or set db2_tar_sha256 for a different build.
+          when:
+            - not db2_installed.stat.exists
+            - db2_tar_sha | length > 0
+            - (not db2_tar_final.stat.exists) or (db2_tar_final.stat.checksum | default('') != db2_tar_sha)
+
+        - name: Create the Db2 media work directory
+          file:
+            path: "{{ db2_media_dir }}"
+            state: directory
+            mode: "0755"
+          when: not db2_installed.stat.exists
+
+        - name: Unpack the Db2 media
+          unarchive:
+            src: "{{ db2_tar }}"
+            dest: "{{ db2_media_dir }}"
+            remote_src: true
+            creates: "{{ db2_media_dir }}/universal/db2_install"
+          when: not db2_installed.stat.exists
+
+        # db2_install runs db2prereqcheck itself and stops when a requirement is missing (it is not forced).
+        # -y accepts the license, -n makes it non-interactive, -p SERVER installs the Db2 server.
+        - name: Run the Db2 silent install
+          shell: |
+            ./db2_install -y -n -b {{ db2_dir }} -p SERVER -l /var/tmp/db2_install.log > /var/tmp/db2_install.out 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              echo "db2_install failed with rc=$rc"
+              tail -n 40 /var/tmp/db2_install.out
+              echo "--- prerequisite check log"
+              tail -n 40 /tmp/db2prereqcheck.log.* 2>/dev/null
+              exit $rc
+            fi
+          args:
+            executable: /bin/bash
+            chdir: "{{ db2_media_dir }}/universal"
+          async: 3600
+          poll: 15
+          when: not db2_installed.stat.exists
+
+        - name: Confirm the Db2 binaries are installed
+          stat:
+            path: "{{ db2_dir }}/bin/db2"
+          register: db2_installed_after
+          failed_when: not db2_installed_after.stat.exists
+
+        - name: Create the Db2 groups
+          group:
+            name: "{{ item }}"
+            state: present
+          loop:
+            - db2iadm1
+            - db2fadm1
+
+        - name: Create the Db2 instance owner and fenced users
+          user:
+            name: "{{ item.name }}"
+            group: "{{ item.group }}"
+            shell: /bin/bash
+            create_home: true
+            state: present
+          loop:
+            - { name: "{{ db2_inst }}", group: db2iadm1 }
+            - { name: "{{ db2_fenced }}", group: db2fadm1 }
+
+        - name: Write the instance owner password to a temporary 0600 file
+          copy:
+            dest: /root/.db2_chpw
+            content: "{{ db2_inst }}:{{ db_admin_password }}\n"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+
+        - name: Set the instance owner OS password (db_admin_password)
+          shell: "chpasswd < /root/.db2_chpw; rc=$?; rm -f /root/.db2_chpw; exit $rc"
+          args:
+            executable: /bin/bash
+          no_log: true
+
+        # 12.1 db2icrt fails with DBI20196E unless -sharedgroup or -nosharedgroup is given (-nosharedgroup = world
+        # file permissions). It is passed only for 12.1 (icrt_opts in db2_release_map); 11.5 is left unchanged.
+        - name: Create the Db2 instance
+          command: "{{ db2_dir }}/instance/db2icrt {{ db2_rel.icrt_opts }} -u {{ db2_fenced }} {{ db2_inst }}"
+          args:
+            creates: "/home/{{ db2_inst }}/sqllib/db2profile"
+
+        # The instance is stopped here, so the TCP/IP settings are applied before the first start.
+        - name: Configure TCP/IP communication for the instance
+          shell: >-
+            runuser -l {{ db2_inst }} -c
+            '. ~/sqllib/db2profile; db2set DB2COMM=tcpip && db2 update dbm cfg using SVCENAME {{ db2_tcp_port }}'
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Start the Db2 instance
+          shell: |
+            runuser -l {{ db2_inst }} -c '. ~/sqllib/db2profile
+            out=$(db2start 2>&1); rc=$?
+            echo "$out"
+            [ $rc -eq 0 ] && exit 0
+            echo "$out" | grep -q SQL1026N && exit 0
+            exit $rc'
+          args:
+            executable: /bin/bash
+          register: db2_start
+          changed_when: "'SQL1026N' not in db2_start.stdout"
+
+        - name: Create the Db2 database (this can take a few minutes)
+          shell: |
+            runuser -l {{ db2_inst }} -c '. ~/sqllib/db2profile
+            if db2 list db directory | grep -qi "Database name *= {{ db2_dbname }}$"; then echo "database {{ db2_dbname }} already exists"; exit 0; fi
+            db2 create database {{ db2_dbname }}'
+          args:
+            executable: /bin/bash
+          async: 1800
+          poll: 10
+          register: db2_create
+          changed_when: "'DB20000I' in db2_create.stdout"
+          failed_when: db2_create.rc not in [0, 2]
+
+        - name: Verify the database accepts connections and answers a query
+          shell: |
+            runuser -l {{ db2_inst }} -c '. ~/sqllib/db2profile
+            db2 connect to {{ db2_dbname }} || exit 1
+            db2 "select count(*) as tables from syscat.tables" || exit 1
+            db2 connect reset >/dev/null 2>&1; exit 0'
+          args:
+            executable: /bin/bash
+          register: db2_query
+          changed_when: false
+          failed_when: false
+
+        - name: Collect Db2 diagnostics when the connection check failed
+          shell: |
+            runuser -l {{ db2_inst }} -c '. ~/sqllib/db2profile
+            echo "--- db2level"; db2level | head -n 8
+            echo "--- db directory"; db2 list db directory
+            echo "--- db2diag.log (last 30 lines)"; tail -n 30 ~/sqllib/db2dump/DIAG0000/db2diag.log 2>/dev/null || tail -n 30 ~/sqllib/db2dump/db2diag.log'
+          args:
+            executable: /bin/bash
+          register: db2_diag
+          changed_when: false
+          failed_when: false
+          when: db2_query.rc != 0
+
+        - name: Fail with the Db2 connection error
+          fail:
+            msg: |-
+              The Db2 database {{ db2_dbname }} did not accept a connection or a query (rc={{ db2_query.rc }}).
+              {{ db2_query.stdout | default('') }}
+              {{ db2_query.stderr | default('') }}
+              {{ db2_diag.stdout | default('') }}
+          when: db2_query.rc != 0
+
+        - name: Verify the instance listens on the Db2 TCP port
+          shell: "ss -ltn | awk '{print $4}' | grep -E '[:.]{{ db2_tcp_port }}$'"
+          register: db2_listen
+          retries: 6
+          delay: 5
+          until: db2_listen.rc == 0
+          changed_when: false
+
+        - name: Show the Db2 license (product and expiry)
+          shell: ". /home/{{ db2_inst }}/sqllib/db2profile; {{ db2_dir }}/adm/db2licm -l"
+          args:
+            executable: /bin/bash
+          register: db2_license
+          changed_when: false
+          failed_when: false
+
+        # Start the instance at boot and stop it cleanly. The helper scripts treat "already started" (SQL1026N) and
+        # "already stopped" (SQL1032N) as success, so starting the unit after the playbook started Db2 is a no-op.
+        - name: Create the Db2 instance start helper
+          copy:
+            dest: /usr/local/sbin/db2-instance-start.sh
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/bin/bash
+              . /home/{{ db2_inst }}/sqllib/db2profile
+              out=$(db2start 2>&1); rc=$?
+              echo "$out"
+              [ $rc -eq 0 ] && exit 0
+              echo "$out" | grep -q SQL1026N && exit 0
+              exit $rc
+
+        - name: Create the Db2 instance stop helper
+          copy:
+            dest: /usr/local/sbin/db2-instance-stop.sh
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/bin/bash
+              . /home/{{ db2_inst }}/sqllib/db2profile
+              out=$(db2stop force 2>&1); rc=$?
+              echo "$out"
+              [ $rc -eq 0 ] && exit 0
+              echo "$out" | grep -q SQL1032N && exit 0
+              exit $rc
+
+        - name: Create the Db2 systemd unit
+          copy:
+            dest: /etc/systemd/system/db2-instance.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=IBM Db2 instance {{ db2_inst }}
+              After=network-online.target
+              Wants=network-online.target
+
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              User={{ db2_inst }}
+              Group=db2iadm1
+              ExecStart=/usr/local/sbin/db2-instance-start.sh
+              ExecStop=/usr/local/sbin/db2-instance-stop.sh
+              TimeoutStartSec=300
+              TimeoutStopSec=300
+
+              [Install]
+              WantedBy=multi-user.target
+
+        - name: Enable and start the Db2 unit
+          systemd:
+            name: db2-instance
+            daemon_reload: true
+            enabled: true
+            state: started
+
+        - name: Verify the unit is active and the database still answers
+          shell: |
+            systemctl is-active --quiet db2-instance || exit 1
+            runuser -l {{ db2_inst }} -c '. ~/sqllib/db2profile; db2 connect to {{ db2_dbname }} || exit 1; db2 connect reset >/dev/null 2>&1; exit 0'
+          args:
+            executable: /bin/bash
+          register: db2_unit_check
+          retries: 6
+          delay: 10
+          until: db2_unit_check.rc == 0
+          changed_when: false
+
+        - name: Remove the unpacked Db2 media (the downloaded archive is kept)
+          file:
+            path: "{{ db2_media_dir }}"
+            state: absent
+
+        - name: Display the Db2 connection settings
+          debug:
+            msg:
+              - "Instance: {{ db2_inst }} (OS user, password = db_admin_password)"
+              - "Database: {{ db2_dbname }}"
+              - "TCP port: {{ db2_tcp_port }}"
+              - "Install path: {{ db2_dir }} ({{ db2_rel.full }})"
+              - "License: {{ db2_license.stdout_lines | default([]) | select('search', '(?i)product name|license type|expiry') | list }}"
+              - "systemd unit: db2-instance.service"
+      when:
+        - platform == 'linux'
+        - db_type == 'db2'
+        - ansible_os_family == 'RedHat'
+
+
+    # Informix 14.10 Developer Edition. The media (ibm.server.<version>.Linux.64.x86_64.tar) is a signed wrapper:
+    # outer tar -> inner tar -> ids_install. The target pulls the outer tar from the file server (same sshpass
+    # scp method and source_ssh_password credential as Oracle), unless informix_package_url is set.
+    - name: Linux | IBM Informix on RedHat family
+      vars:
+        ifx_dir: /opt/ibm/informix
+        ifx_server: "{{ informix_server_name | default('ol_informix1410') }}"
+        ifx_tar: "{{ informix_tar_file | default('/opt/ibm.server.14.10.13.10.Linux.64.x86_64.tar') }}"
+        ifx_tar_src: "{{ source_installer_path | default(ifx_tar) }}"
+        ifx_tar_sha256: "{{ informix_tar_sha256 | default('e63a0c37ab1ab95b0d71a1cf73b62b5a86967454c97cd612dafdafc558dece9e') }}"
+      block:
+        - name: Check whether Informix is already installed
+          stat:
+            path: "{{ ifx_dir }}/bin/oninit"
+          register: ifx_installed
+
+        - name: Install Informix OS prerequisites (the installer JVM needs a non-CFF font)
+          dnf:
+            name:
+              - libaio
+              - pam
+              - ncurses-libs
+              - ncurses-compat-libs
+              - libgcc
+              - libstdc++
+              - elfutils-libelf
+              - bc
+              - tar
+              - fontconfig
+              - dejavu-sans-fonts
+              - java-11-openjdk
+            state: present
+            skip_broken: true
+
+        # ids_install searches PATH for a Java first and only uses its bundled one when none is found, so an
+        # older default Java (1.8 on some images) fails with UnsupportedClassVersionError (needs Java 11).
+        # Java 17.0.8 and newer has a separate IBM-documented installer problem, so Java 11 is forced.
+        - name: Find a Java 11 runtime to force on the Informix installer
+          shell: "ls -d /usr/lib/jvm/java-11-openjdk*/bin/java 2>/dev/null | head -1"
+          register: ifx_java11
+          changed_when: false
+          failed_when: ifx_java11.stdout | length == 0
+
+        - name: Create the informix group
+          group:
+            name: informix
+            state: present
+
+        - name: Create the informix user
+          user:
+            name: informix
+            group: informix
+            shell: /bin/bash
+            create_home: true
+            state: present
+
+        - name: Check whether the Informix media is already on the target
+          stat:
+            path: "{{ ifx_tar }}"
+            get_checksum: false
+          register: ifx_tar_stat
+          when: not ifx_installed.stat.exists
+
+        - name: Download the Informix media from informix_package_url
+          get_url:
+            url: "{{ informix_installer_url }}"
+            dest: "{{ ifx_tar }}"
+            mode: "0644"
+          when:
+            - not ifx_installed.stat.exists
+            - not ifx_tar_stat.stat.exists
+            - informix_installer_url | length > 0
+
+        - name: Require the file server credential when the Informix media must be fetched
+          assert:
+            that:
+              - source_ssh_password is defined
+              - source_ssh_password | length > 0
+            fail_msg: "Injected credential variable missing: source_ssh_password (file server password for {{ file_server_user }}@{{ file_server_host }})"
+          when:
+            - not ifx_installed.stat.exists
+            - not ifx_tar_stat.stat.exists
+            - informix_installer_url | length == 0
+
+        - name: Install sshpass on the target when it is missing (needed for the scp step)
+          shell: "command -v sshpass >/dev/null 2>&1 || dnf install -y sshpass"
+          register: ifx_sshpass
+          changed_when: "'Installed' in ifx_sshpass.stdout"
+          failed_when: false
+          when:
+            - not ifx_installed.stat.exists
+            - not ifx_tar_stat.stat.exists
+            - informix_installer_url | length == 0
+
+        - name: Write the file server password to a temporary 0600 file (keeps it off command lines and out of -vvv logs)
+          copy:
+            dest: /root/.informix_scp_pw
+            content: "{{ source_ssh_password }}"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+          when:
+            - not ifx_installed.stat.exists
+            - not ifx_tar_stat.stat.exists
+            - informix_installer_url | length == 0
+
+        - name: Copy the Informix media from the file server to the target via scp
+          # scp -O exists only in OpenSSH 8.7 and newer; OpenSSH 8.0 on RHEL 8 rejects it as an unknown option.
+          shell: |
+            SCP_O="-O"
+            scp -O 2>&1 | grep -qi "unknown option" && SCP_O=""
+            sshpass -f /root/.informix_scp_pw \
+              scp $SCP_O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 \
+              {{ file_server_user }}@{{ file_server_host }}:{{ ifx_tar_src }} \
+              {{ ifx_tar }} > /var/tmp/informix_scp.log 2>&1
+          args:
+            executable: /bin/bash
+            creates: "{{ ifx_tar }}"
+          async: 1800
+          poll: 10
+          register: ifx_scp
+          ignore_errors: true
+          when:
+            - not ifx_installed.stat.exists
+            - not ifx_tar_stat.stat.exists
+            - informix_installer_url | length == 0
+
+        - name: Remove the temporary password file
+          file:
+            path: /root/.informix_scp_pw
+            state: absent
+
+        - name: Read the scp log when the copy failed
+          shell: "grep -v '^$' /var/tmp/informix_scp.log | tail -n 8 2>&1; ls -lh {{ ifx_tar }} 2>&1"
+          register: ifx_scp_log
+          changed_when: false
+          failed_when: false
+          when: ifx_scp.failed | default(false)
+
+        - name: Fail with the scp error
+          fail:
+            msg: |-
+              Copying the Informix media from {{ file_server_user }}@{{ file_server_host }}:{{ ifx_tar_src }} failed.
+              {{ ifx_scp_log.stdout | default('') }}
+              {{ ifx_scp.msg | default('') }}
+          when: ifx_scp.failed | default(false)
+
+        - name: Checksum the Informix media
+          stat:
+            path: "{{ ifx_tar }}"
+            checksum_algorithm: sha256
+            get_checksum: true
+          register: ifx_tar_final
+          when: not ifx_installed.stat.exists
+
+        - name: Fail when the Informix media checksum does not match
+          fail:
+            msg: >-
+              {{ ifx_tar }} is missing or its sha256 ({{ ifx_tar_final.stat.checksum | default('n/a') }})
+              is not the expected {{ ifx_tar_sha256 }}. Delete the file and rerun, or set informix_tar_sha256 for a different build.
+          when:
+            - not ifx_installed.stat.exists
+            - ifx_tar_sha256 | length > 0
+            - (not ifx_tar_final.stat.exists) or (ifx_tar_final.stat.checksum | default('') != ifx_tar_sha256)
+
+        - name: Create the Informix media work directories
+          file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0755"
+          loop:
+            - /tmp/informix_media
+            - /tmp/informix_media/ids
+          when: not ifx_installed.stat.exists
+
+        - name: Unpack the outer (signed) Informix media
+          unarchive:
+            src: "{{ ifx_tar }}"
+            dest: /tmp/informix_media
+            remote_src: true
+            creates: "/tmp/informix_media/{{ ifx_tar | basename }}"
+          when: not ifx_installed.stat.exists
+
+        - name: Unpack the inner Informix installer tar
+          unarchive:
+            src: "/tmp/informix_media/{{ ifx_tar | basename }}"
+            dest: /tmp/informix_media/ids
+            remote_src: true
+            creates: /tmp/informix_media/ids/ids_install
+          when: not ifx_installed.stat.exists
+
+        - name: Write the Informix silent install response file
+          copy:
+            dest: /tmp/informix_install.properties
+            owner: root
+            group: root
+            mode: "0600"
+            content: |
+              LICENSE_ACCEPTED=TRUE
+              USER_INSTALL_DIR={{ ifx_dir }}
+              IDS_INSTANCE_CREATE=1
+              IDS_INSTANCE_INIT=1
+              IDS_INFORMIXSERVER={{ ifx_server }}
+          when: not ifx_installed.stat.exists
+
+        # INFORMIXDIR in the environment overrides USER_INSTALL_DIR (IBM defect IC98753), so it is removed here.
+        - name: Run the Informix silent installer
+          shell: >-
+            env -u INFORMIXDIR /tmp/informix_media/ids/ids_install LAX_VM {{ ifx_java11.stdout }} -i silent
+            -f /tmp/informix_install.properties > /var/tmp/informix_install.log 2>&1
+          args:
+            executable: /bin/bash
+            chdir: /tmp/informix_media/ids
+          async: 1800
+          poll: 15
+          register: ifx_install
+          failed_when: false
+          when: not ifx_installed.stat.exists
+
+        - name: Check that the installer produced oninit
+          stat:
+            path: "{{ ifx_dir }}/bin/oninit"
+          register: ifx_oninit
+
+        - name: Read the installer log when the install failed
+          shell: "tail -n 40 /var/tmp/informix_install.log 2>&1; ls -t /tmp/*nformix* /var/tmp/*nformix* 2>/dev/null | head -5"
+          register: ifx_install_log
+          changed_when: false
+          failed_when: false
+          when: not ifx_oninit.stat.exists
+
+        - name: Fail with the Informix installer error
+          fail:
+            msg: |-
+              Informix installer did not create {{ ifx_dir }}/bin/oninit (installer rc={{ ifx_install.rc | default('n/a') }}).
+              {{ ifx_install_log.stdout | default('') }}
+          when: not ifx_oninit.stat.exists
+
+        - name: Remove the response file
+          file:
+            path: /tmp/informix_install.properties
+            state: absent
+
+        # The installer names the files after the instance (onconfig.<server>, sqlhosts.<server>); there is no
+        # plain "sqlhosts". Confirmed from the running oninit environment on a RHEL 8.10 test host.
+        - name: Wait for the Informix server to be On-Line
+          shell: |
+            runuser -u informix -- env INFORMIXDIR={{ ifx_dir }} INFORMIXSERVER={{ ifx_server }} \
+              INFORMIXSQLHOSTS={{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }} ONCONFIG=onconfig.{{ ifx_server }} \
+              {{ ifx_dir }}/bin/onstat - 2>&1 | tee /var/tmp/informix_onstat.txt | grep -q "On-Line"
+          args:
+            executable: /bin/bash
+          register: ifx_online
+          retries: 12
+          delay: 10
+          until: ifx_online.rc == 0
+          changed_when: false
+          failed_when: false
+
+        - name: Read Informix state when the server is not On-Line
+          shell: "cat /var/tmp/informix_onstat.txt 2>&1; ls {{ ifx_dir }}/etc 2>&1 | grep -E 'onconfig|sqlhosts'; echo '--- sqlhosts'; cat {{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }} 2>&1; echo '--- install log'; tail -n 30 /var/tmp/informix_install.log 2>&1"
+          register: ifx_state
+          changed_when: false
+          failed_when: false
+          when: ifx_online.rc != 0
+
+        - name: Fail when the Informix server is not On-Line
+          fail:
+            msg: |-
+              Informix {{ ifx_server }} is not On-Line after the install.
+              {{ ifx_state.stdout | default('') }}
+          when: ifx_online.rc != 0
+
+        - name: Read the Informix connection entries (server name, protocol, host, port)
+          shell: "grep -v -E '^#|^[[:space:]]*$' {{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }}"
+          register: ifx_sqlhosts
+          changed_when: false
+          failed_when: false
+
+        - name: Run a real query through dbaccess against sysmaster
+          shell: |
+            runuser -u informix -- env INFORMIXDIR={{ ifx_dir }} INFORMIXSERVER={{ ifx_server }} \
+              INFORMIXSQLHOSTS={{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }} ONCONFIG=onconfig.{{ ifx_server }} \
+              PATH={{ ifx_dir }}/bin:/usr/bin:/bin \
+              bash -c 'echo "select first 3 name from sysdatabases;" | dbaccess sysmaster -' 2>&1
+          args:
+            executable: /bin/bash
+          register: ifx_dbaccess
+          changed_when: false
+          failed_when: false
+
+        - name: Find the TCP port the Informix server listens on
+          shell: |
+            for p in $(grep -E 'soctcp' {{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }} | grep -v '^#' | awk '{print $4}'); do
+              case "$p" in
+                ''|*[!0-9]*) n=$(getent services "$p" | awk '{split($2,a,"/"); print a[1]}') ;;
+                *) n="$p" ;;
+              esac
+              [ -n "$n" ] && ss -ltn | grep -q ":$n " && echo "$n"
+            done | head -1
+          args:
+            executable: /bin/bash
+          register: ifx_port
+          changed_when: false
+          failed_when: false
+
+        - name: Fail when the Informix server cannot be queried or does not listen on TCP
+          fail:
+            msg: |-
+              Informix is On-Line but the connection check failed.
+              dbaccess (rc={{ ifx_dbaccess.rc | default('n/a') }}): {{ ifx_dbaccess.stdout | default('') }}
+              Listening TCP port found: {{ ifx_port.stdout | default('none') }}
+              sqlhosts.{{ ifx_server }}:
+              {{ ifx_sqlhosts.stdout | default('(unreadable)') }}
+          when: ifx_dbaccess.rc != 0 or (ifx_port.stdout | default('') | length == 0)
+
+        - name: Give the informix login shell the Informix environment (so onstat and dbaccess work after su - informix)
+          blockinfile:
+            path: /home/informix/.bash_profile
+            create: true
+            owner: informix
+            group: informix
+            mode: "0644"
+            marker: "# {mark} ANSIBLE MANAGED BLOCK Informix"
+            block: |
+              export INFORMIXDIR={{ ifx_dir }}
+              export INFORMIXSERVER={{ ifx_server }}
+              export INFORMIXSQLHOSTS={{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }}
+              export ONCONFIG=onconfig.{{ ifx_server }}
+              export PATH=$INFORMIXDIR/bin:$PATH
+
+        # The start command never uses oninit -i (it initializes disk space). IBM documents that an existing root
+        # dbspace is not reinitialized unless FULL_DISK_INIT=1, but -i is still avoided. The unit first checks whether
+        # the server is already On-Line (the installer started it), so starting the unit is a no-op in that case.
+        - name: Create the Informix systemd unit (start at boot, clean shutdown with onmode -ky)
+          copy:
+            dest: /etc/systemd/system/informix.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=IBM Informix Server {{ ifx_server }}
+              After=network-online.target
+              Wants=network-online.target
+
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              User=informix
+              Group=informix
+              Environment=INFORMIXDIR={{ ifx_dir }}
+              Environment=INFORMIXSERVER={{ ifx_server }}
+              Environment=INFORMIXSQLHOSTS={{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }}
+              Environment=ONCONFIG=onconfig.{{ ifx_server }}
+              Environment=PATH={{ ifx_dir }}/bin:/usr/local/bin:/usr/bin:/bin
+              ExecStart=/bin/sh -c 'onstat - 2>&1 | grep -q "On-Line" || exec oninit -vy'
+              ExecStop={{ ifx_dir }}/bin/onmode -ky
+              TimeoutStartSec=300
+              TimeoutStopSec=300
+
+              [Install]
+              WantedBy=multi-user.target
+
+        - name: Enable and start the Informix unit
+          systemd:
+            name: informix
+            daemon_reload: true
+            enabled: true
+            state: started
+
+        - name: Verify the unit is active and the server is still On-Line
+          shell: |
+            systemctl is-active --quiet informix || exit 1
+            runuser -u informix -- env INFORMIXDIR={{ ifx_dir }} INFORMIXSERVER={{ ifx_server }} \
+              INFORMIXSQLHOSTS={{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }} ONCONFIG=onconfig.{{ ifx_server }} \
+              {{ ifx_dir }}/bin/onstat - 2>&1 | grep -q "On-Line"
+          args:
+            executable: /bin/bash
+          register: ifx_unit_check
+          retries: 6
+          delay: 10
+          until: ifx_unit_check.rc == 0
+          changed_when: false
+
+        - name: Display the Informix connection settings
+          debug:
+            msg:
+              - "Server name: {{ ifx_server }}"
+              - "TCP port in use: {{ ifx_port.stdout }}"
+              - "sqlhosts file: {{ ifx_dir }}/etc/sqlhosts.{{ ifx_server }}"
+              - "sqlhosts entries: {{ ifx_sqlhosts.stdout_lines }}"
+              - "systemd unit: informix.service"
+      when:
+        - platform == 'linux'
+        - db_type == 'informix'
+        - ansible_os_family == 'RedHat'
+
+    - name: Windows | PostgreSQL not yet implemented
+      fail:
+        msg: "Windows automated installation for PostgreSQL is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'postgresql'
+
+    - name: Windows | MySQL not yet implemented
+      fail:
+        msg: "Windows automated installation for MySQL is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'mysql'
+
+    - name: Windows | MariaDB not yet implemented
+      fail:
+        msg: "Windows automated installation for MariaDB is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'mariadb'
+
+    - name: Windows | MongoDB not yet implemented
+      fail:
+        msg: "Windows automated installation for MongoDB is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'mongodb'
+
+    - name: Windows | Cassandra not yet implemented
+      fail:
+        msg: "Windows automated installation for Cassandra is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'cassandra'
+
+    - name: Windows | Oracle not yet implemented
+      fail:
+        msg: "Windows automated installation for Oracle is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'oracle'
+
+    - name: Windows | Db2 not yet implemented
+      fail:
+        msg: "Windows automated installation for Db2 is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'db2'
+
+    - name: Windows | Informix not yet implemented
+      fail:
+        msg: "Windows automated installation for Informix is not yet implemented."
+      when:
+        - platform == 'windows'
+        - db_type == 'informix'
+
+  post_tasks:
+    - name: Display success message
+      vars:
+        oracle_zip_install: "{{ db_type == 'oracle' and oracle_release in oracle_release_map }}"
+        oracle_label: "{{ ('Oracle Database ' ~ oracle_release) if oracle_zip_install | bool else 'Oracle Database Free 23ai' }}"
+      debug:
+        msg: |
+          Database installation completed.
+
+          Details:
+          - Platform: {{ platform }}
+          - Type: {{ db_type }}
+          - Release: {{ oracle_label if db_type == 'oracle' else (('Db2 ' ~ db2_rel.full) if db_type == 'db2' else 'n/a') }}
+          - Database Name: {{ db_name | upper if db_type == 'db2' else db_name }}
+          - Admin User: {{ 'sys / system / pdbadmin (db_admin_user is ignored for Oracle)' if db_type == 'oracle' else ('db2inst1 (OS user, password = db_admin_password; db_admin_user is ignored for Db2)' if db_type == 'db2' else db_admin_user) }}
+          - Port: {{ ifx_port.stdout if (db_type == 'informix' and ifx_port is defined and (ifx_port.stdout | default('') | length > 0)) else db_port }}
+          - Data Directory: {{ oracle_data_dir if oracle_zip_install | bool else data_dir }}
+          - ORACLE_HOME: {{ oracle_home if oracle_zip_install | bool else 'n/a' }}
+
+# Made with Bob

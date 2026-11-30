@@ -1,0 +1,347 @@
+---
+# Guardium External S-TAP (container) - manual deployment without Kubernetes and without a load balancer.
+#
+# Follows "Deploying External S-TAP manually" (container_mgmt.sh from https://github.com/IBM/Guardium_External_S-TAP).
+# One run deploys one cluster of External S-TAP containers on ONE host (server_ip) and points it at the collector.
+# Everything comes from the AWX survey; nothing is installed or copied by hand.
+#
+# Survey / extra vars
+#   server_ip, server_user, server_password   target host (same as the other install_* playbooks)
+#   collector_ip                              Guardium collector the containers forward traffic to
+#   estap_image_tag                           multiple choice, tag of icr.io/guardium/guardium_external_s-tap
+#   estap_image_tag_override                  optional, a tag that is not in the list yet (wins over estap_image_tag)
+#   estap_container_num                       optional, number of containers (default 1)
+#   estap_db_host, estap_db_port, estap_db_type
+#                                             optional, database the cluster relays to. When estap_db_host is set,
+#                                             port and type are required. When empty, set them on the collector later.
+#
+# Traffic is not encrypted (no --proxy-secret) and no load balancer script is used (--lb-script is not passed).
+# Container tool: Podman on RHEL, Docker on Ubuntu and SUSE. container_mgmt.sh picks Podman when it finds it.
+
+- name: Setup Dynamic Target Host
+  hosts: localhost
+  gather_facts: no
+  tasks:
+    - name: Add target server dynamically
+      add_host:
+        name: dynamic_estap_target
+        groups: dynamic_estap_targets
+        ansible_host: "{{ server_ip | trim }}"
+        ansible_user: "{{ server_user }}"
+        ansible_password: "{{ server_password }}"
+        ansible_ssh_pass: "{{ server_password }}"
+        ansible_become_password: "{{ server_password }}"
+        ansible_connection: ssh
+        ansible_shell_type: sh
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no"
+        ansible_ssh_extra_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no"
+
+- name: Deploy Guardium External S-TAP containers
+  hosts: dynamic_estap_targets
+  gather_facts: yes
+  become: yes
+  become_method: su
+  vars:
+    estap_image_repo: icr.io/guardium/guardium_external_s-tap
+    estap_tags_url: https://icr.io/v2/guardium/guardium_external_s-tap/tags/list
+    # container_mgmt.sh is pinned to a commit and verified by checksum so every run uses the same script.
+    estap_script_commit: 2d5cf8baf0c936df167ab6d02c44c0e483a69234
+    estap_script_url: "https://raw.githubusercontent.com/IBM/Guardium_External_S-TAP/{{ estap_script_commit }}/container_mgmt.sh"
+    estap_script_sha256: bfd8d1ad59910a32a4262f7c39dcc9b9f825c00e2c8ae46cbf253c9d8815be3f
+    estap_dir: /opt/estap
+    estap_script_path: /opt/estap/container_mgmt.sh
+    # container_mgmt.sh runs "ssh <user>@<host>" itself, so the deploy user must log in to the host with a key.
+    estap_svc_user: root
+    estap_tag: "{{ (estap_image_tag_override | default('') | trim) if ((estap_image_tag_override | default('') | trim) | length > 0) else (estap_image_tag | default('') | trim) }}"
+    estap_count: "{{ (estap_container_num | default('') | string | trim) or '1' }}"
+    estap_db_host_v: "{{ estap_db_host | default('') | string | trim }}"
+    estap_db_port_v: "{{ estap_db_port | default('') | string | trim }}"
+    estap_db_type_v: "{{ estap_db_type | default('') | string | trim | lower }}"
+    estap_valid_db_types: [oracle, mssql, sybase, mongodb, db2, mysql, memsql, mariadb, pgsql, greenplumdb, verticadb, redis, dynamodb, el_search, amazons3, cockroach, netezza, hana, snowflake, trd, redshift, milvus, couch, neo4j, hypersql, tigergraph, oceanbase]
+
+  pre_tasks:
+    - name: Validate required survey fields
+      assert:
+        that:
+          - server_ip is defined
+          - server_ip | trim | length > 0
+          - server_user is defined
+          - server_user | length > 0
+          - server_password is defined
+          - server_password | length > 0
+          - collector_ip is defined
+          - collector_ip | trim | length > 0
+          - estap_tag | length > 0
+        fail_msg: "Required survey fields missing: server_ip, server_user, server_password, collector_ip, estap_image_tag"
+
+    - name: Validate tag, container count and database settings
+      assert:
+        that:
+          - estap_tag is match('^v[0-9]+(\.[0-9]+)*$')
+          - estap_count is match('^[0-9]+$')
+          - estap_count | int >= 1
+          - (estap_db_host_v | length == 0) or (estap_db_port_v is match('^[0-9]+$'))
+          - (estap_db_host_v | length == 0) or (estap_db_type_v in estap_valid_db_types)
+        fail_msg: >-
+          Invalid survey values. The image tag must look like v12.2.4.2, the container count must be 1 or more.
+          When estap_db_host is set, estap_db_port must be a number and estap_db_type one of: {{ estap_valid_db_types | join(', ') }}.
+
+    - name: Check the target OS and architecture are supported
+      assert:
+        that:
+          - ansible_architecture == 'x86_64'
+          - (ansible_os_family == 'RedHat' and ansible_distribution_major_version | int >= 8)
+            or ansible_os_family == 'Debian' or ansible_os_family == 'Suse'
+        fail_msg: >-
+          External S-TAP automation supports x86_64 RHEL 8 or newer, Ubuntu/Debian and SUSE.
+          Found {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_architecture }}).
+
+    - name: Read the tags published for the External S-TAP image
+      uri:
+        url: "{{ estap_tags_url }}"
+        return_content: yes
+        timeout: 30
+      register: estap_registry
+
+    - name: Fail early when the chosen tag does not exist on icr.io
+      assert:
+        that:
+          - estap_tag in estap_registry.json.tags
+        fail_msg: >-
+          Tag {{ estap_tag }} is not published for {{ estap_image_repo }}.
+          Available 12.x tags: {{ estap_registry.json.tags | select('match', '^v12') | list | join(', ') }}
+
+  tasks:
+    - name: Display deployment plan
+      debug:
+        msg: >-
+          Deploying {{ estap_count }} External S-TAP container(s) from {{ estap_image_repo }}:{{ estap_tag }}
+          on {{ ansible_host }} ({{ ansible_distribution }} {{ ansible_distribution_version }}),
+          collector {{ collector_ip | trim }}{{ ', database ' ~ estap_db_type_v ~ ' ' ~ estap_db_host_v ~ ':' ~ estap_db_port_v if estap_db_host_v | length > 0 else ', database not set (configure it on the collector)' }}
+
+    # ---- container tool -------------------------------------------------------------------------------------
+    - name: Install Podman and net-tools on RedHat family
+      dnf:
+        name:
+          - podman
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    - name: Install net-tools on RedHat family (container_mgmt.sh uses netstat to find a free port)
+      dnf:
+        name: net-tools
+        state: present
+      failed_when: false
+      when: ansible_os_family == 'RedHat'
+
+    - name: Restart Podman containers after a reboot
+      systemd:
+        name: podman-restart.service
+        enabled: yes
+      failed_when: false
+      when: ansible_os_family == 'RedHat'
+
+    - name: Install Docker and net-tools on Debian family
+      apt:
+        name:
+          - docker.io
+          - net-tools
+        state: present
+        update_cache: yes
+      when: ansible_os_family == 'Debian'
+
+    # Docker comes from the SLES Containers Module. If the repo is missing, the message below says so.
+    - name: Install Docker on SUSE
+      command: timeout 900 zypper --non-interactive --gpg-auto-import-keys install -y docker net-tools
+      args:
+        creates: /usr/bin/docker
+      register: estap_suse_docker
+      when: ansible_os_family == 'Suse'
+
+    - name: Start and enable Docker (Debian family and SUSE)
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+      when: ansible_os_family in ['Debian', 'Suse']
+
+    - name: Detect the container tool container_mgmt.sh will use
+      shell: "if command -v podman >/dev/null 2>&1; then echo podman; elif command -v docker >/dev/null 2>&1; then echo docker; fi"
+      register: estap_runtime_result
+      changed_when: false
+
+    - name: Fail when no container tool is installed
+      assert:
+        that:
+          - estap_runtime_result.stdout | trim | length > 0
+        fail_msg: >-
+          Neither podman nor docker is installed on {{ ansible_host }}.
+          On SUSE the docker package needs the Containers Module; enable it, then re-run.
+
+    - name: Set the container tool
+      set_fact:
+        estap_runtime: "{{ estap_runtime_result.stdout | trim }}"
+
+    # ---- ssh to itself (container_mgmt.sh runs plain "ssh user@host") ---------------------------------------
+    - name: Look up the deploy user's home directory
+      getent:
+        database: passwd
+        key: "{{ estap_svc_user }}"
+
+    - name: Set the deploy user's home directory
+      set_fact:
+        estap_home: "{{ getent_passwd[estap_svc_user][4] }}"
+
+    - name: Create the .ssh directory
+      file:
+        path: "{{ estap_home }}/.ssh"
+        state: directory
+        owner: "{{ estap_svc_user }}"
+        mode: '0700'
+
+    - name: Create an ssh key for the deploy user
+      command: ssh-keygen -q -t ed25519 -N "" -f {{ estap_home }}/.ssh/id_ed25519
+      args:
+        creates: "{{ estap_home }}/.ssh/id_ed25519"
+
+    - name: Read the public key
+      slurp:
+        src: "{{ estap_home }}/.ssh/id_ed25519.pub"
+      register: estap_pubkey
+
+    - name: Authorize the key for the deploy user on this host
+      lineinfile:
+        path: "{{ estap_home }}/.ssh/authorized_keys"
+        line: "{{ estap_pubkey.content | b64decode | trim }}"
+        create: yes
+        owner: "{{ estap_svc_user }}"
+        mode: '0600'
+
+    - name: Trust the local host key
+      shell: |
+        K={{ estap_home }}/.ssh/known_hosts
+        if ssh-keygen -F localhost -f "$K" >/dev/null 2>&1; then exit 0; fi
+        out=$(ssh-keyscan -T 10 -t ed25519,ecdsa,rsa localhost 2>/dev/null)
+        if [ -z "$out" ]; then echo "ssh-keyscan returned nothing, is sshd running on this host?" >&2; exit 1; fi
+        echo "$out" >> "$K"
+        echo added
+      register: estap_known_hosts
+      changed_when: "'added' in estap_known_hosts.stdout"
+
+    - name: Restore SELinux labels on the .ssh directory
+      command: restorecon -R {{ estap_home }}/.ssh
+      changed_when: false
+      failed_when: false
+      when: ansible_selinux.status | default('disabled') == 'enabled'
+
+    - name: Check that the deploy user can ssh to localhost without a password
+      command: ssh -o BatchMode=yes -o StrictHostKeyChecking=yes {{ estap_svc_user }}@localhost true
+      changed_when: false
+      register: estap_ssh_test
+      failed_when: false
+
+    - name: Fail with a clear message when ssh to localhost does not work
+      fail:
+        msg: >-
+          {{ estap_svc_user }} cannot ssh to localhost with a key, which container_mgmt.sh needs.
+          Check that sshd allows key login for {{ estap_svc_user }} (PermitRootLogin prohibit-password or yes).
+          ssh said: {{ estap_ssh_test.stderr }}
+      when: estap_ssh_test.rc != 0
+
+    # ---- deploy -----------------------------------------------------------------------------------------------
+    - name: Create the External S-TAP working directory
+      file:
+        path: "{{ estap_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Download container_mgmt.sh (pinned commit, checksum verified)
+      get_url:
+        url: "{{ estap_script_url }}"
+        dest: "{{ estap_script_path }}"
+        checksum: "sha256:{{ estap_script_sha256 }}"
+        mode: '0755'
+
+    - name: Generate a UUID for the cluster
+      command: cat /proc/sys/kernel/random/uuid
+      register: estap_uuid_result
+      changed_when: false
+
+    - name: Set the cluster UUID and state file
+      set_fact:
+        estap_uuid: "{{ estap_uuid_result.stdout | trim }}"
+        estap_state_file: "{{ estap_dir }}/cluster-{{ estap_uuid_result.stdout | trim }}.state"
+
+    - name: Create the External S-TAP cluster with container_mgmt.sh
+      command: >-
+        {{ estap_script_path }} --ni --c
+        --svc-image {{ (estap_image_repo ~ ':' ~ estap_tag) | quote }}
+        --svc-host localhost
+        --svc-host-user {{ estap_svc_user | quote }}
+        --svc-container-num {{ estap_count | quote }}
+        --uuid {{ estap_uuid | quote }}
+        --sqlguard-ip {{ (collector_ip | trim) | quote }}
+        --state-file {{ estap_state_file | quote }}
+        {{ ('--db-host ' ~ (estap_db_host_v | quote) ~ ' --db-port ' ~ (estap_db_port_v | quote) ~ ' --db-type ' ~ (estap_db_type_v | quote)) if estap_db_host_v | length > 0 else '' }}
+      args:
+        chdir: "{{ estap_dir }}"
+      register: estap_deploy
+      # The script prints "Error: ..." for a container it could not start but can still exit 0.
+      failed_when: "estap_deploy.rc != 0 or ('Error: ' in estap_deploy.stdout)"
+
+    - name: Display deployment output
+      debug:
+        var: estap_deploy.stdout_lines
+
+    # A container can be "Up" while the guard_stap process inside it keeps crashing; supervisord then logs
+    # "guard_stap entered FATAL state" about 10 seconds after start. Give it time, then look for that.
+    - name: Give the External S-TAP process time to start inside the containers
+      pause:
+        seconds: 30
+
+    - name: Count running containers
+      shell: "{{ estap_runtime }} ps -q --filter name={{ estap_uuid }} | wc -l"
+      register: estap_running
+      changed_when: false
+      failed_when: false
+
+    - name: Count containers whose guard_stap process failed
+      shell: |
+        n=0
+        for c in $({{ estap_runtime }} ps -aq --filter name={{ estap_uuid }}); do
+          if {{ estap_runtime }} logs "$c" 2>&1 | grep -q "guard_stap entered FATAL state"; then n=$((n+1)); fi
+        done
+        echo $n
+      register: estap_fatal
+      changed_when: false
+      failed_when: false
+
+    - name: Collect container status and recent logs
+      shell: |
+        {{ estap_runtime }} ps -a --filter name={{ estap_uuid }}
+        for c in $({{ estap_runtime }} ps -aq --filter name={{ estap_uuid }}); do
+          echo "=== logs of $c"
+          {{ estap_runtime }} logs --tail 40 "$c" 2>&1
+        done
+      register: estap_status
+      changed_when: false
+      failed_when: false
+
+    - name: Display container status
+      debug:
+        var: estap_status.stdout_lines
+
+    - name: Fail when the containers are not running or guard_stap keeps failing
+      fail:
+        msg: >-
+          External S-TAP cluster {{ estap_uuid }} is not healthy: {{ estap_running.stdout | trim }} of {{ estap_count }}
+          container(s) running, {{ estap_fatal.stdout | trim }} with guard_stap in FATAL state. See the logs above.
+      when: estap_running.stdout | trim | int != estap_count | int or estap_fatal.stdout | trim | int > 0
+
+    - name: Display success message
+      debug:
+        msg: |
+          External S-TAP cluster {{ estap_uuid }} is running on {{ ansible_host }} with {{ estap_count }} container(s),
+          image {{ estap_image_repo }}:{{ estap_tag }}, container tool {{ estap_runtime }}.
+          State file (keep it for upgrade or delete): {{ estap_state_file }}
+          Check the collector's External S-TAP instances page to see it connected.

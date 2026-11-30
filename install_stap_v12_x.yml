@@ -1,0 +1,154 @@
+---
+- name: Setup Dynamic Target Host
+  hosts: localhost
+  gather_facts: no
+  tasks:
+    - name: Add target server dynamically
+      add_host:
+        name: dynamic_stap_target
+        groups: dynamic_targets
+        ansible_host: "{{ server_ip | trim }}"
+        ansible_user: "{{ server_user }}"
+        ansible_password: "{{ server_password }}"
+        ansible_ssh_pass: "{{ server_password }}"
+        ansible_become_password: "{{ server_password }}"
+        ansible_connection: ssh
+        ansible_shell_type: sh
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no"
+        ansible_ssh_extra_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no"
+
+- name: Install S-TAP v12.x with Shell Installer via SCP
+  hosts: dynamic_targets
+  gather_facts: yes
+  become: yes
+  become_method: su
+  vars:
+    collector_ip: "{{ collector_ip }}"
+    install_dir: "{{ install_dir | default('/usr/local') }}"
+    stap_installer: "{{ stap_installer }}"
+    stap_installer_file: "{{ stap_installer | trim }}"
+    source_host: "{{ source_host | default('file-server.example.com') }}"
+    source_user: "{{ source_user | default('root') }}"
+    source_password: "{{ source_ssh_password }}"
+    source_installer_path: ""
+    target_installer_path: "/tmp/{{ stap_installer_file }}"
+
+  pre_tasks:
+    - name: Validate required user inputs
+      assert:
+        that:
+          - server_ip is defined
+          - server_ip | trim | length > 0
+          - server_user is defined
+          - server_user | length > 0
+          - server_password is defined
+          - server_password | length > 0
+          - collector_ip is defined
+          - collector_ip | trim | length > 0
+          - install_dir is defined
+          - install_dir | trim | length > 0
+          - stap_installer is defined
+          - stap_installer | trim | length > 0
+        fail_msg: "Required survey fields missing: server_ip, server_user, server_password, collector_ip, install_dir, stap_installer"
+
+    - name: Validate injected source credential password
+      assert:
+        that:
+          - source_password is defined
+          - source_password | length > 0
+        fail_msg: "Injected credential variable missing: source_ssh_password"
+
+    - name: Set default source installer path
+      set_fact:
+        resolved_source_installer_path: "{{ '/var/stap-repository/installers/v12.x/' ~ stap_installer_file if (source_installer_path | length == 0) else source_installer_path }}"
+
+    # The installer is staged on the AWX execution node for every OS (same as the GIM playbooks). The target never
+    # needs sshpass, and the scp -O option that RHEL 7/8 targets reject is not used on the target.
+    - name: Create local temporary directory for installer staging
+      delegate_to: localhost
+      become: false
+      tempfile:
+        state: directory
+        prefix: awx-stap-v12_x-
+      register: local_installer_stage
+
+  tasks:
+    - name: Display selected installer
+      debug:
+        msg: "Installing S-TAP v12.x using {{ stap_installer_file }} from {{ source_host }} on {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Ensure installation directory exists
+      file:
+        path: "{{ install_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Copy S-TAP installer from source host to AWX execution node
+      delegate_to: localhost
+      become: false
+      shell: >
+        sshpass -p '{{ source_password }}'
+        scp -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+        {{ source_user }}@{{ source_host }}:{{ resolved_source_installer_path }}
+        {{ local_installer_stage.path }}/{{ stap_installer_file }}
+      register: source_scp_result
+      changed_when: true
+
+    - name: Copy S-TAP installer from AWX execution node to target
+      copy:
+        src: "{{ local_installer_stage.path }}/{{ stap_installer_file }}"
+        dest: "{{ target_installer_path }}"
+        mode: '0755'
+      register: target_copy_result
+
+    - name: Ensure installer is executable
+      file:
+        path: "{{ target_installer_path }}"
+        mode: '0755'
+        state: file
+
+    # The installer builds the KTAP module locally when no prebuilt one matches the kernel.
+    # It needs make, a compiler and the kernel headers (error: "make not found ... Could not build KTAP").
+    - name: Install KTAP build prerequisites (Debian/Ubuntu)
+      apt:
+        name:
+          - make
+          - gcc
+          - "linux-headers-{{ ansible_kernel }}"
+        state: present
+        update_cache: yes
+      when: ansible_os_family == 'Debian'
+
+    - name: Run S-TAP installer using supported shell wrapper flow
+      shell: |
+        cd /tmp
+        {{ target_installer_path }} --ni --dir {{ install_dir }} --tapip {{ ansible_host }} --sqlguardip {{ collector_ip }}
+      args:
+        creates: /usr/local/guardium/guard_stap
+      register: install_result
+
+    - name: Display installation result
+      debug:
+        var: install_result.stdout_lines
+
+    - name: Verify S-TAP service
+      systemd:
+        name: guard_utap
+        state: started
+        enabled: yes
+      register: service_status
+
+    - name: Display success message
+      debug:
+        msg: "✅ S-TAP v12.x successfully installed using {{ stap_installer_file }}"
+
+  post_tasks:
+    - name: Remove local temporary installer staging directory
+      delegate_to: localhost
+      become: false
+      file:
+        path: "{{ local_installer_stage.path }}"
+        state: absent
+      when:
+        - local_installer_stage is defined
+        - local_installer_stage.path is defined
