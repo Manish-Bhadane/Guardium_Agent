@@ -851,11 +851,48 @@
             line: "broadcast_rpc_address: {{ ansible_default_ipv4.address }}"
           register: cassandra_bcast
 
+        # The Cassandra RPM ships only a SysV init script (/etc/rc.d/init.d/cassandra) and no systemd unit,
+        # and RHEL 9 does not reliably expose it to systemd, so install a native unit.
+        # With both present, "systemctl enable" tries /usr/lib/systemd/systemd-sysv-install, which is missing
+        # on RHEL 9, and fails. Remove the SysV script so only the native unit remains.
+        - name: Remove the Cassandra SysV init script
+          file:
+            path: /etc/rc.d/init.d/cassandra
+            state: absent
+
+        - name: Install a systemd unit for Cassandra
+          copy:
+            dest: /etc/systemd/system/cassandra.service
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Apache Cassandra
+              After=network-online.target
+              Wants=network-online.target
+
+              [Service]
+              Type=forking
+              User=cassandra
+              Group=cassandra
+              RuntimeDirectory=cassandra
+              PIDFile=/run/cassandra/cassandra.pid
+              ExecStart=/usr/sbin/cassandra -p /run/cassandra/cassandra.pid
+              Restart=on-failure
+              TimeoutStartSec=300
+              LimitNOFILE=100000
+              LimitNPROC=32768
+              LimitMEMLOCK=infinity
+              LimitAS=infinity
+
+              [Install]
+              WantedBy=multi-user.target
+
         - name: Start and enable Cassandra service
           systemd:
             name: cassandra
             state: "{{ 'restarted' if cassandra_bcast.changed else 'started' }}"
             enabled: true
+            daemon_reload: true
 
         - name: Wait for Cassandra to accept CQL connections on port 9042
           wait_for:
